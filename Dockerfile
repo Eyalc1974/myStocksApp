@@ -26,7 +26,7 @@ COPY *.json /app/seed-data/
 COPY --from=builder /app/target/trading-model*.jar app.jar
 # Copy startup script
 COPY entrypoint.sh /app/entrypoint.sh
-RUN chmod +x /app/entrypoint.sh
+RUN sed -i 's/\r$//' /app/entrypoint.sh && chmod +x /app/entrypoint.sh
 # Set environment variable for data directory (Railway volume mount point)
 ENV DATA_DIR=/data
 # Expose port if needed (adjust based on your application)
