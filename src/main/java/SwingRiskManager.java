@@ -3,7 +3,7 @@
  * 
  * Implements:
  * - ATR-based stop loss using daily ATR (not intraday)
- * - Structural stop anchoring below recent swing lows
+ * - Two-ATR stop loss constrained to a 3.5%-5.5% distance
  * - Volatility-adjusted position sizing with fixed dollar risk
  * - Position notional hard cap to prevent over-leverage
  * - Risk percentage filtering (3-6% range)
@@ -14,8 +14,8 @@ public class SwingRiskManager {
     private static final double MAX_RISK_PER_TRADE_USD = 30.0;  // Maximum dollar risk per trade
     private static final double MAX_POSITION_NOTIONAL_USD = 1050.0;  // Hard cap for position size
     private static final double ATR_MULTIPLIER = 2.0;  // ATR multiplier for swing trades (2-5 days)
-    private static final double MIN_RISK_PERCENT = 3.0;  // Minimum risk percentage (3%)
-    private static final double MAX_RISK_PERCENT = 6.0;  // Maximum risk percentage (6%)
+    private static final double MIN_RISK_PERCENT = 3.5;  // Minimum stop distance (3.5%)
+    private static final double MAX_RISK_PERCENT = 5.5;  // Maximum stop distance (5.5%)
     private static final double RISK_REWARD_RATIO = 2.5;  // Target risk/reward ratio
     
     /**
@@ -66,7 +66,7 @@ public class SwingRiskManager {
      * @param ticker Stock symbol
      * @param currentPrice Current market price
      * @param dailyAtr14 Daily ATR (14-period) - MUST be from daily bars, not intraday
-     * @param lowestLow3Days Lowest price in the last 3 trading days
+     * @param lowestLow3Days Lowest price in the last 3 trading days (retained for API compatibility)
      * @return OrderPlan with calculated position size, stop loss, and take profit
      */
     public static OrderPlan calculateSwingExit(String ticker, double currentPrice, 
@@ -76,14 +76,10 @@ public class SwingRiskManager {
             return new OrderPlan(0, 0, 0, 0, 0, 0, 0, "Invalid input parameters");
         }
         
-        // 1. Calculate structural stop (anchored below recent swing low)
-        double structuralStop = lowestLow3Days - (0.5 * dailyAtr14);
-        
-        // 2. Calculate pure ATR stop (simple multiple below entry)
-        double pureAtrStop = currentPrice - (ATR_MULTIPLIER * dailyAtr14);
-        
-        // 3. Use the more conservative (lower) stop price
-        double stopLossPrice = Math.min(structuralStop, pureAtrStop);
+        // Use the two-ATR stop, constrained to the requested 3.5%-5.5% distance.
+        double stopDistance = Math.max(currentPrice * MIN_RISK_PERCENT / 100.0,
+            Math.min(currentPrice * MAX_RISK_PERCENT / 100.0, ATR_MULTIPLIER * dailyAtr14));
+        double stopLossPrice = currentPrice - stopDistance;
         
         // 4. Calculate risk per share
         double riskPerShare = currentPrice - stopLossPrice;
@@ -95,22 +91,11 @@ public class SwingRiskManager {
         // 5. Calculate risk percentage
         double riskPercent = (riskPerShare / currentPrice) * 100.0;
         
-        // 6. Filter trades with risk outside acceptable range (3-6%)
-        if (riskPercent < MIN_RISK_PERCENT) {
-            return new OrderPlan(0, stopLossPrice, 0, riskPerShare, riskPercent, 0, 0, 
-                String.format("Risk too low (%.2f%% < %.2f%%)", riskPercent, MIN_RISK_PERCENT));
-        }
-        
-        if (riskPercent > MAX_RISK_PERCENT) {
-            return new OrderPlan(0, stopLossPrice, 0, riskPerShare, riskPercent, 0, 0, 
-                String.format("Risk too high (%.2f%% > %.2f%%)", riskPercent, MAX_RISK_PERCENT));
-        }
-        
-        // 7. Calculate shares based on fixed dollar risk
-        int sharesByRisk = (int) (MAX_RISK_PER_TRADE_USD / riskPerShare);
+        // Size against both fixed dollar risk and the hard notional cap.
+        int sharesByRisk = (int) Math.floor(MAX_RISK_PER_TRADE_USD / riskPerShare);
         
         // 8. Enforce hard cap on position notional value
-        int sharesByCapital = (int) (MAX_POSITION_NOTIONAL_USD / currentPrice);
+        int sharesByCapital = (int) Math.floor(MAX_POSITION_NOTIONAL_USD / currentPrice);
         int finalShares = Math.min(sharesByRisk, sharesByCapital);
         
         if (finalShares <= 0) {

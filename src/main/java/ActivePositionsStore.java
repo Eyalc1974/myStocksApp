@@ -1,4 +1,5 @@
 import com.fasterxml.jackson.annotation.JsonIgnoreProperties;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.nio.charset.StandardCharsets;
@@ -54,7 +55,19 @@ public class ActivePositionsStore {
     @JsonIgnoreProperties(ignoreUnknown = true)
     public static class PositionsData {
         public List<Position> positions = new ArrayList<>();
+        public List<JsonNode> brokerPositions = new ArrayList<>();
+        public List<JsonNode> brokerOpenOrders = new ArrayList<>();
         public String lastUpdatedNy;
+    }
+
+    public static class BrokerSnapshot {
+        public final List<JsonNode> positions;
+        public final List<JsonNode> openOrders;
+
+        private BrokerSnapshot(List<JsonNode> positions, List<JsonNode> openOrders) {
+            this.positions = positions;
+            this.openOrders = openOrders;
+        }
     }
 
     private final Object lock = new Object();
@@ -99,6 +112,20 @@ public class ActivePositionsStore {
         }
     }
 
+    public BrokerSnapshot syncWithAlpaca(AlpacaTradingClient client) throws Exception {
+        if (client == null) throw new IllegalArgumentException("Alpaca client is required");
+        List<JsonNode> brokerPositions = client.getOpenPositionsOrThrow();
+        List<JsonNode> brokerOpenOrders = client.getOpenOrdersOrThrow();
+
+        synchronized (lock) {
+            PositionsData data = load();
+            data.brokerPositions = new ArrayList<>(brokerPositions);
+            data.brokerOpenOrders = new ArrayList<>(brokerOpenOrders);
+            persist(data);
+        }
+        return new BrokerSnapshot(brokerPositions, brokerOpenOrders);
+    }
+
     private void persist(PositionsData data) {
         synchronized (lock) {
             try {
@@ -106,7 +133,9 @@ public class ActivePositionsStore {
                 Path tmp = dataFile.resolveSibling(dataFile.getFileName().toString() + ".tmp");
                 om.writerWithDefaultPrettyPrinter().writeValue(tmp.toFile(), data);
                 Files.move(tmp, dataFile, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE);
-            } catch (Exception ignore) {}
+            } catch (Exception e) {
+                throw new IllegalStateException("Could not persist positions to " + dataFile, e);
+            }
         }
     }
 

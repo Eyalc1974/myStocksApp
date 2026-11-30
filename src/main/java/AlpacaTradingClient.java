@@ -7,11 +7,17 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
+import java.time.DayOfWeek;
+import java.time.LocalTime;
+import java.time.ZoneId;
+import java.time.ZonedDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * AlpacaTradingClient - Handles real trading operations via Alpaca API using HTTP requests
@@ -23,6 +29,9 @@ import java.util.Map;
  * - Account information retrieval
  */
 public class AlpacaTradingClient {
+
+    private static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
+    private static final ReentrantLock SELL_ORDER_LOCK = new ReentrantLock();
     
     private String apiKey;
     private String apiSecret;
@@ -157,6 +166,10 @@ public class AlpacaTradingClient {
             return new ArrayList<>();
         }
     }
+
+    public List<JsonNode> getOpenPositionsOrThrow() throws Exception {
+        return toJsonList(get("/v2/positions"));
+    }
     
     /**
      * Get all orders
@@ -176,6 +189,18 @@ public class AlpacaTradingClient {
             return new ArrayList<>();
         }
     }
+
+    public List<JsonNode> getOpenOrdersOrThrow() throws Exception {
+        return toJsonList(get("/v2/orders?status=open&nested=false"));
+    }
+
+    private List<JsonNode> toJsonList(JsonNode response) {
+        List<JsonNode> items = new ArrayList<>();
+        if (response != null && response.isArray()) {
+            response.forEach(items::add);
+        }
+        return items;
+    }
     
     /**
      * Place a market buy order
@@ -188,20 +213,7 @@ public class AlpacaTradingClient {
      * Place a market buy order with specified time in force
      */
     public JsonNode buyMarket(String symbol, double quantity, String timeInForce) throws Exception {
-        if (!initialized) {
-            throw new IllegalStateException("Alpaca client not initialized");
-        }
-        
-        System.out.println("[AlpacaTradingClient] Placing market BUY order: " + symbol + " qty=" + quantity);
-        
-        Map<String, Object> orderData = new HashMap<>();
-        orderData.put("symbol", symbol);
-        orderData.put("qty", quantity);
-        orderData.put("side", "buy");
-        orderData.put("type", "market");
-        orderData.put("time_in_force", timeInForce);
-        
-        return post("/v2/orders", orderData);
+        throw new IllegalStateException("Market BUY orders are disabled; use a capped limit order");
     }
     
     /**
@@ -219,6 +231,11 @@ public class AlpacaTradingClient {
             throw new IllegalStateException("Alpaca client not initialized");
         }
         
+        validateBuyOrder(symbol, quantity, limitPrice);
+        if (!isRegularEntryTime()) {
+            throw new IllegalStateException("Buy orders are blocked outside 09:45-16:00 ET");
+        }
+        requireBrokerMarketOpen();
         System.out.println("[AlpacaTradingClient] Placing limit BUY order: " + symbol + " qty=" + quantity + 
             " limit=" + limitPrice);
         
@@ -229,7 +246,37 @@ public class AlpacaTradingClient {
         orderData.put("type", "limit");
         orderData.put("time_in_force", timeInForce);
         orderData.put("limit_price", limitPrice);
+        orderData.put("client_order_id", newEntryClientOrderId());
         
+        return post("/v2/orders", orderData);
+    }
+
+    public JsonNode buyLimitBracket(String symbol, double quantity, double limitPrice,
+            double takeProfitPrice, double stopLossPrice) throws Exception {
+        if (!initialized) {
+            throw new IllegalStateException("Alpaca client not initialized");
+        }
+        if (!isRegularEntryTime()) {
+            throw new IllegalStateException("Buy orders are blocked outside 09:45-16:00 ET");
+        }
+        requireBrokerMarketOpen();
+        validateBuyOrder(symbol, quantity, limitPrice);
+        if (!Double.isFinite(takeProfitPrice) || !Double.isFinite(stopLossPrice)
+                || takeProfitPrice <= limitPrice || stopLossPrice <= 0 || stopLossPrice >= limitPrice) {
+            throw new IllegalArgumentException("Invalid bracket take-profit or stop-market price");
+        }
+
+        Map<String, Object> orderData = new HashMap<>();
+        orderData.put("symbol", symbol);
+        orderData.put("qty", quantity);
+        orderData.put("side", "buy");
+        orderData.put("type", "limit");
+        orderData.put("time_in_force", "gtc");
+        orderData.put("limit_price", roundPrice(limitPrice));
+        orderData.put("client_order_id", newEntryClientOrderId());
+        orderData.put("order_class", "bracket");
+        orderData.put("take_profit", Map.of("limit_price", roundPrice(takeProfitPrice)));
+        orderData.put("stop_loss", Map.of("stop_price", roundPrice(stopLossPrice)));
         return post("/v2/orders", orderData);
     }
     
@@ -247,17 +294,24 @@ public class AlpacaTradingClient {
         if (!initialized) {
             throw new IllegalStateException("Alpaca client not initialized");
         }
-        
-        System.out.println("[AlpacaTradingClient] Placing market SELL order: " + symbol + " qty=" + quantity);
-        
-        Map<String, Object> orderData = new HashMap<>();
-        orderData.put("symbol", symbol);
-        orderData.put("qty", quantity);
-        orderData.put("side", "sell");
-        orderData.put("type", "market");
-        orderData.put("time_in_force", timeInForce);
-        
-        return post("/v2/orders", orderData);
+        SELL_ORDER_LOCK.lock();
+        try {
+            double safeQuantity = getSellableQuantity(symbol, quantity);
+            if (safeQuantity <= 0) return null;
+            requireRegularSellTime();
+            requireBrokerMarketOpen();
+            System.out.println("[AlpacaTradingClient] Placing market SELL order: " + symbol + " qty=" + safeQuantity);
+
+            Map<String, Object> orderData = new HashMap<>();
+            orderData.put("symbol", symbol);
+            orderData.put("qty", safeQuantity);
+            orderData.put("side", "sell");
+            orderData.put("type", "market");
+            orderData.put("time_in_force", timeInForce);
+            return post("/v2/orders", orderData);
+        } finally {
+            SELL_ORDER_LOCK.unlock();
+        }
     }
     
     /**
@@ -275,18 +329,26 @@ public class AlpacaTradingClient {
             throw new IllegalStateException("Alpaca client not initialized");
         }
         
-        System.out.println("[AlpacaTradingClient] Placing limit SELL order: " + symbol + " qty=" + quantity + 
-            " limit=" + limitPrice);
-        
-        Map<String, Object> orderData = new HashMap<>();
-        orderData.put("symbol", symbol);
-        orderData.put("qty", quantity);
-        orderData.put("side", "sell");
-        orderData.put("type", "limit");
-        orderData.put("time_in_force", timeInForce);
-        orderData.put("limit_price", limitPrice);
-        
-        return post("/v2/orders", orderData);
+        SELL_ORDER_LOCK.lock();
+        try {
+            double safeQuantity = getSellableQuantity(symbol, quantity);
+            if (safeQuantity <= 0) return null;
+            requireRegularSellTime();
+            requireBrokerMarketOpen();
+            System.out.println("[AlpacaTradingClient] Placing limit SELL order: " + symbol + " qty=" + safeQuantity +
+                " limit=" + limitPrice);
+
+            Map<String, Object> orderData = new HashMap<>();
+            orderData.put("symbol", symbol);
+            orderData.put("qty", safeQuantity);
+            orderData.put("side", "sell");
+            orderData.put("type", "limit");
+            orderData.put("time_in_force", timeInForce);
+            orderData.put("limit_price", limitPrice);
+            return post("/v2/orders", orderData);
+        } finally {
+            SELL_ORDER_LOCK.unlock();
+        }
     }
     
     /**
@@ -297,31 +359,36 @@ public class AlpacaTradingClient {
         if (!initialized) {
             throw new IllegalStateException("Alpaca client not initialized");
         }
-        
-        System.out.println("[AlpacaTradingClient] Placing BRACKET order: " + symbol + " qty=" + quantity + 
-            " side=" + side + " TP=" + takeProfitPrice + " SL=" + stopLossPrice);
-        
-        Map<String, Object> orderData = new HashMap<>();
-        orderData.put("symbol", symbol);
-        orderData.put("qty", quantity);
-        orderData.put("side", side);
-        orderData.put("type", "market");
-        // Use "day" for fractional orders, "gtc" for whole shares
-        orderData.put("time_in_force", quantity % 1 != 0 ? "day" : "gtc");
-        orderData.put("order_class", "bracket");
-        
-        Map<String, Object> takeProfit = new HashMap<>();
-        takeProfit.put("limit_price", takeProfitPrice);
-        orderData.put("take_profit", takeProfit);
-        
-        Map<String, Object> stopLoss = new HashMap<>();
-        stopLoss.put("stop_price", stopLossPrice);
-        if (stopLossLimitPrice != null) {
-            stopLoss.put("limit_price", stopLossLimitPrice);
+        if ("buy".equalsIgnoreCase(side)) {
+            throw new IllegalStateException("Market-entry bracket orders are disabled; use buyLimitBracket");
         }
-        orderData.put("stop_loss", stopLoss);
-        
-        return post("/v2/orders", orderData);
+        if (!"sell".equalsIgnoreCase(side)) {
+            throw new IllegalArgumentException("Bracket side must be sell");
+        }
+
+        SELL_ORDER_LOCK.lock();
+        try {
+            double safeQuantity = getSellableQuantity(symbol, quantity);
+            if (safeQuantity <= 0) return null;
+            requireRegularSellTime();
+            requireBrokerMarketOpen();
+
+            System.out.println("[AlpacaTradingClient] Placing BRACKET order: " + symbol + " qty=" + safeQuantity +
+                " side=" + side + " TP=" + takeProfitPrice + " SL=" + stopLossPrice);
+
+            Map<String, Object> orderData = new HashMap<>();
+            orderData.put("symbol", symbol);
+            orderData.put("qty", safeQuantity);
+            orderData.put("side", side);
+            orderData.put("type", "market");
+            orderData.put("time_in_force", "day");
+            orderData.put("order_class", "bracket");
+            orderData.put("take_profit", Map.of("limit_price", takeProfitPrice));
+            orderData.put("stop_loss", Map.of("stop_price", stopLossPrice));
+            return post("/v2/orders", orderData);
+        } finally {
+            SELL_ORDER_LOCK.unlock();
+        }
     }
     
     /**
@@ -329,7 +396,9 @@ public class AlpacaTradingClient {
      */
     public JsonNode buyBracket(String symbol, double quantity, double takeProfitPrice, 
             double stopLossPrice, Double stopLossLimitPrice) throws Exception {
-        return placeBracketOrder(symbol, quantity, "buy", takeProfitPrice, stopLossPrice, stopLossLimitPrice);
+        double currentPrice = getCurrentPrice(symbol);
+        if (currentPrice <= 0) throw new IllegalStateException("Could not fetch a current price for " + symbol);
+        return buyLimitBracket(symbol, quantity, roundPrice(currentPrice * 1.001), takeProfitPrice, stopLossPrice);
     }
     
     /**
@@ -364,8 +433,12 @@ public class AlpacaTradingClient {
      * Close a position (sell all shares)
      */
     public JsonNode closePosition(String symbol) throws Exception {
-        System.out.println("[AlpacaTradingClient] Closing position: " + symbol);
-        return delete("/v2/positions/" + symbol);
+        double heldQuantity = getLongPositionQuantity(symbol);
+        if (heldQuantity <= 0) {
+            System.err.println("[AlpacaTradingClient] Refusing to close " + symbol + ": no long position is held");
+            return null;
+        }
+        return sellMarket(symbol, heldQuantity);
     }
     
     /**
@@ -412,6 +485,126 @@ public class AlpacaTradingClient {
             return null;
         }
     }
+
+    public JsonNode getPositionOrThrow(String symbol) throws Exception {
+        validateSymbol(symbol);
+        try {
+            return get("/v2/positions/" + symbol.trim().toUpperCase());
+        } catch (RuntimeException e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("HTTP 404:")) return null;
+            throw e;
+        }
+    }
+
+    public double getLongPositionQuantity(String symbol) throws Exception {
+        JsonNode position = getPositionOrThrow(symbol);
+        if (position == null || !"long".equalsIgnoreCase(position.path("side").asText("long"))) return 0;
+        double quantity = position.path("qty").asDouble(0);
+        return Math.max(0, quantity);
+    }
+
+    private double getSellableQuantity(String symbol, double requestedQuantity) throws Exception {
+        validateSymbol(symbol);
+        if (!Double.isFinite(requestedQuantity) || requestedQuantity <= 0) {
+            System.err.println("[AlpacaTradingClient] Refusing invalid sell quantity for " + symbol + ": " + requestedQuantity);
+            return 0;
+        }
+        double heldQuantity = getLongPositionQuantity(symbol);
+        if (heldQuantity <= 0) {
+            System.err.println("[AlpacaTradingClient] Refusing SELL for " + symbol + ": no long position is held");
+            return 0;
+        }
+
+        double pendingSellQuantity = 0;
+        for (JsonNode order : getOpenOrdersOrThrow()) {
+            if (symbol.equalsIgnoreCase(order.path("symbol").asText())
+                    && "sell".equalsIgnoreCase(order.path("side").asText())) {
+                pendingSellQuantity += Math.max(0,
+                    order.path("qty").asDouble(0) - order.path("filled_qty").asDouble(0));
+            }
+        }
+        double clampedQuantity = clampSellQuantity(requestedQuantity, heldQuantity, pendingSellQuantity);
+        if (clampedQuantity <= 0) {
+            System.err.println("[AlpacaTradingClient] Refusing duplicate SELL for " + symbol +
+                ": held=" + heldQuantity + ", already ordered=" + pendingSellQuantity);
+            return 0;
+        }
+        if (clampedQuantity < requestedQuantity) {
+            System.err.println("[AlpacaTradingClient] Clamped SELL for " + symbol + " from " +
+                requestedQuantity + " to " + clampedQuantity + " shares (available long quantity)");
+        }
+        return clampedQuantity;
+    }
+
+    static double clampSellQuantity(double requestedQuantity, double heldQuantity, double pendingSellQuantity) {
+        if (!Double.isFinite(requestedQuantity) || requestedQuantity <= 0
+                || !Double.isFinite(heldQuantity) || heldQuantity <= 0
+                || !Double.isFinite(pendingSellQuantity) || pendingSellQuantity < 0) {
+            return 0;
+        }
+        return Math.min(requestedQuantity, Math.max(0, heldQuantity - pendingSellQuantity));
+    }
+
+    public static boolean isRegularEntryTime() {
+        ZonedDateTime now = ZonedDateTime.now(NEW_YORK);
+        LocalTime time = now.toLocalTime();
+        return isWeekday(now) && !time.isBefore(LocalTime.of(9, 45)) && time.isBefore(LocalTime.of(16, 0));
+    }
+
+    public static boolean isRegularMarketTime() {
+        ZonedDateTime now = ZonedDateTime.now(NEW_YORK);
+        LocalTime time = now.toLocalTime();
+        return isWeekday(now) && !time.isBefore(LocalTime.of(9, 30)) && time.isBefore(LocalTime.of(16, 0));
+    }
+
+    public boolean isBrokerMarketOpen() throws Exception {
+        return get("/v2/clock").path("is_open").asBoolean(false);
+    }
+
+    private void requireBrokerMarketOpen() throws Exception {
+        if (!isBrokerMarketOpen()) {
+            throw new IllegalStateException("Alpaca reports the market is closed; order submission aborted");
+        }
+    }
+
+    private static boolean isRegularSellTime() {
+        ZonedDateTime now = ZonedDateTime.now(NEW_YORK);
+        LocalTime time = now.toLocalTime();
+        return isWeekday(now) && !time.isBefore(LocalTime.of(9, 35)) && time.isBefore(LocalTime.of(16, 0));
+    }
+
+    private static boolean isWeekday(ZonedDateTime now) {
+        DayOfWeek day = now.getDayOfWeek();
+        return day != DayOfWeek.SATURDAY && day != DayOfWeek.SUNDAY;
+    }
+
+    private static void requireRegularSellTime() {
+        if (!isRegularSellTime()) {
+            throw new IllegalStateException("Sell orders are blocked outside 09:35-16:00 ET");
+        }
+    }
+
+    private static void validateSymbol(String symbol) {
+        if (symbol == null || !symbol.trim().matches("[A-Za-z0-9.\\-]{1,16}")) {
+            throw new IllegalArgumentException("Invalid ticker symbol");
+        }
+    }
+
+    private static double roundPrice(double price) {
+        return Math.round(price * 100.0) / 100.0;
+    }
+
+    private static void validateBuyOrder(String symbol, double quantity, double limitPrice) {
+        validateSymbol(symbol);
+        if (!Double.isFinite(quantity) || quantity <= 0 || !Double.isFinite(limitPrice) || limitPrice <= 0
+                || quantity * limitPrice > 1050.0) {
+            throw new IllegalArgumentException("Buy order exceeds the $1,050 notional cap or has invalid sizing");
+        }
+    }
+
+    private static String newEntryClientOrderId() {
+        return "mystocks-entry-" + UUID.randomUUID().toString().replace("-", "");
+    }
     
     /**
      * Check if we have an open position for a symbol
@@ -445,6 +638,13 @@ public class AlpacaTradingClient {
             System.err.println("[AlpacaTradingClient] Error getting order " + orderId + ": " + e.getMessage());
             return null;
         }
+    }
+
+    public JsonNode getOrderOrThrow(String orderId) throws Exception {
+        if (orderId == null || !orderId.matches("[A-Za-z0-9-]{1,64}")) {
+            throw new IllegalArgumentException("Invalid order ID");
+        }
+        return get("/v2/orders/" + orderId);
     }
     
     /**
@@ -480,8 +680,6 @@ public class AlpacaTradingClient {
     
     private JsonNode get(String endpoint) throws Exception {
         System.out.println("[AlpacaTradingClient] GET: " + baseUrl + endpoint);
-        System.out.println("[AlpacaTradingClient] API Key: " + (apiKey != null ? apiKey.substring(0, Math.min(10, apiKey.length())) + "..." : "null"));
-        System.out.println("[AlpacaTradingClient] API Secret: " + (apiSecret != null ? apiSecret.substring(0, Math.min(10, apiSecret.length())) + "..." : "null"));
         
         HttpRequest request = HttpRequest.newBuilder()
             .uri(URI.create(baseUrl + endpoint))

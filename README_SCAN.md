@@ -209,10 +209,19 @@ Final Conviction = (Technical × 1.0) + (Momentum × 0.75) + (Fundamentals × 1.
 - Sends Discord notification
 
 **Risk Management**:
-- Stop loss: Typically 3-5% below entry (based on ATR)
-- Take profit: Capped at 2.5x risk distance (entry - stop loss), with minimum 6% floor
-- Max risk: $20 per $1,000 position (2% risk)
+- Stop loss: Swing trades use 2× Daily ATR(14), constrained to 3.5%-5.5% below entry
+- Take profit: 2.5× stop risk distance, with a minimum 6% target
+- Max risk: $30 per swing trade, with a $1,050 hard notional cap
 - Rejection cooldown: 48-hour cooldown for rejected signals to prevent repeated rejections
+
+### Broker Execution Safety (2026-11)
+
+- Live Alpaca positions and open orders are refreshed before each buy; execution is serialized and re-checks total/sector caps, held symbols, open orders, and the persistent New York trading-day ticker set.
+- Buy entries are blocked before 9:45 AM ET and after the regular session. Entries use limit orders at no more than 0.1% above the signal price and are canceled after 20 minutes if still open.
+- Whole-share sizing is capped at $1,050 notional, including the limit-price buffer. Bracket exits use stop-market orders rather than stop-limit orders.
+- Every submitted sell re-reads the held long quantity and subtracts outstanding sell quantities before clamping the order. Sell submission is blocked before 9:35 AM ET and outside regular market hours.
+- The orphan-position sweeper runs every 15 minutes during market hours and closes positions without a full-quantity protective stop or with unrealized loss at or below -6%, after canceling resting exit orders.
+- Swing stops use `Entry - (2 × Daily ATR(14))`, constrained to 3.5%-5.5% below entry; take-profit is at least 2.5× stop risk and never below a 6% target.
 
 ---
 

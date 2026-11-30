@@ -99,6 +99,7 @@ public class AIToolAgent {
     // Split System Architecture - Separate position stores for Swing vs Intraday
     private static ActivePositionsStore swingPositionsStore;
     private static ActivePositionsStore intradayPositionsStore;
+    private static boolean orphanSweeperScheduled;
     
     static class RejectedSignal {
         public String ticker;
@@ -594,6 +595,11 @@ public class AIToolAgent {
             swingPositionsStore = ActivePositionsStore.createWithLimits(swingCache, SWING_MAX_POSITIONS, SWING_MAX_PER_SECTOR);
             intradayPositionsStore = ActivePositionsStore.createWithLimits(intradayCache, INTRADAY_MAX_POSITIONS, INTRADAY_MAX_PER_SECTOR);
             System.out.println("[AIToolAgent] Initialized split position stores: Swing (8 slots, 2 per sector) and Intraday (5 slots, 1 per sector)");
+            if (!orphanSweeperScheduled) {
+                scheduler.scheduleAtFixedRate(OrphanPositionSweeper::sweepDuringMarketHours,
+                    15, 15, TimeUnit.MINUTES);
+                orphanSweeperScheduled = true;
+            }
             
             loadState();
             if (systemState == null) {
@@ -633,7 +639,7 @@ public class AIToolAgent {
             }, 60, 60, TimeUnit.MINUTES); // Start after 60 min, then every 60 minutes
             */
             
-            // Schedule end-of-day cleanup at 4:30 PM ET (after market close)
+            // End-of-day cleanup may update simulation records but must never queue a real sell after close.
             scheduleEndOfDayCleanup();
             
             // Schedule 48h log rotation for scan-detail.log
@@ -1070,6 +1076,12 @@ public class AIToolAgent {
                     if (!"OPEN".equals(trade.status)) {
                         continue; // Skip already closed trades
                     }
+                    if (tradingManagerInitialized && TradingManager.isRealTrading()
+                            && trade.alpacaOrderId != null && !AlpacaTradingClient.isRegularMarketTime()) {
+                        writeScanLog("[EOD SKIP] " + trade.ticker +
+                            " | real position remains open; refusing after-hours market liquidation");
+                        continue;
+                    }
                     
                     try {
                         // Fetch current price for this ticker
@@ -1096,16 +1108,21 @@ public class AIToolAgent {
                         
                         // Execute real sell via TradingManager if enabled (Alpaca paper trading)
                         if (tradingManagerInitialized && TradingManager.isRealTrading() && trade.alpacaOrderId != null) {
-                            try {
-                                var tradingManagerTrade = TradingManager.sell(trade.ticker, trade.quantity, currentPrice, "EOD_CLOSE");
-                                if (tradingManagerTrade != null) {
-                                    System.out.println("[AIToolAgent] Alpaca SELL order placed: " + trade.ticker + 
-                                        " | Order ID: " + tradingManagerTrade.orderId);
-                                } else {
-                                    System.err.println("[AIToolAgent] Failed to place Alpaca SELL order for " + trade.ticker);
+                            if (AlpacaTradingClient.isRegularMarketTime()) {
+                                try {
+                                    var tradingManagerTrade = TradingManager.sell(trade.ticker, trade.quantity, currentPrice, "EOD_CLOSE");
+                                    if (tradingManagerTrade != null) {
+                                        System.out.println("[AIToolAgent] Alpaca SELL order placed: " + trade.ticker +
+                                            " | Order ID: " + tradingManagerTrade.orderId);
+                                    } else {
+                                        System.err.println("[AIToolAgent] Failed to place Alpaca SELL order for " + trade.ticker);
+                                    }
+                                } catch (Exception e) {
+                                    System.err.println("[AIToolAgent] Alpaca SELL error for " + trade.ticker + ": " + e.getMessage());
                                 }
-                            } catch (Exception e) {
-                                System.err.println("[AIToolAgent] Alpaca SELL error for " + trade.ticker + ": " + e.getMessage());
+                            } else {
+                                System.out.println("[AIToolAgent] Skipping after-hours Alpaca EOD sell for " +
+                                    trade.ticker + " to avoid queueing a pre-market liquidation");
                             }
                         }
                         
@@ -2870,6 +2887,7 @@ public class AIToolAgent {
         public double confidence;
         public double suggestedStopLoss;
         public double suggestedTakeProfit;
+        public double dailyAtr14;
         public double entryPrice; // set during analysis; avoids redundant API call in executeTrade
         public String rejectReason; // set when shouldTrade=false, describes which filter rejected
         public int totalScore;
@@ -4726,6 +4744,7 @@ public class AIToolAgent {
                 Double atrVal = (atrList != null && !atrList.isEmpty()) ? atrList.get(atrList.size() - 1) : null;
                 if (atrVal != null) dailyAtr = atrVal;
             }
+            decision.dailyAtr14 = dailyAtr;
             double rrRatio = getDoubleRisk(agent, "riskRewardRatio", 1.5);
             decision.suggestedStopLoss   = calculateFinalStopPrice(currentPrice, dailyAtr, atrMult, stopLossPct);
             double riskPerShare           = currentPrice - decision.suggestedStopLoss;
@@ -5029,9 +5048,22 @@ public class AIToolAgent {
     }
 
     private static Trade executeTrade(AgentConfig agent, String ticker, TradeDecision decision) {
+        synchronized (TRADE_EXECUTION_LOCK) {
+            return executeTradeLocked(agent, ticker, decision);
+        }
+    }
+
+    private static final Object TRADE_EXECUTION_LOCK = new Object();
+
+    private static Trade executeTradeLocked(AgentConfig agent, String ticker, TradeDecision decision) {
         System.out.println("[AIToolAgent] executeTrade called for " + ticker + " | Agent: " + agent.id + 
             " | tradingManagerInitialized: " + tradingManagerInitialized +
             " | isRealTrading: " + (tradingManagerInitialized ? TradingManager.isRealTrading() : "N/A"));
+        if (tradingManagerInitialized && TradingManager.isRealTrading()
+                && !TradingManager.refreshBrokerSnapshot()) {
+            System.err.println("[AIToolAgent] Skipping " + ticker + " because live Alpaca positions/orders are unavailable");
+            return null;
+        }
         try {
             // Reuse the entry price captured during analysis (avoids a redundant API call).
             // Falls back to fetching only when called outside the normal ticker-centric loop.
@@ -5045,6 +5077,14 @@ public class AIToolAgent {
                 if (prices == null || prices.size() < 1) return null;
                 entryPrice = prices.get(prices.size() - 1);
             }
+            if (!Double.isFinite(entryPrice) || entryPrice <= 0) {
+                System.err.println("[AIToolAgent] Rejecting " + ticker + ": invalid entry price " + entryPrice);
+                return null;
+            }
+            if ("SWING_SYSTEM".equals(agent.systemType) && decision.dailyAtr14 <= 0) {
+                System.err.println("[AIToolAgent] Rejecting " + ticker + ": Daily ATR(14) is unavailable for swing risk sizing");
+                return null;
+            }
             
             Trade trade = new Trade();
             trade.id = UUID.randomUUID().toString().substring(0, 8);
@@ -5052,7 +5092,14 @@ public class AIToolAgent {
             trade.ticker = ticker;
             trade.action = decision.action;
             trade.entryPrice = entryPrice;
-            trade.quantity = 100; // Simulated quantity
+            int maxAllowedShares = (int) Math.floor(1050.0 / entryPrice);
+            int calculatedShares = (int) Math.floor(1000.0 / entryPrice);
+            int finalQuantity = Math.min(calculatedShares, maxAllowedShares);
+            if (finalQuantity <= 0 || finalQuantity * entryPrice > 1050.0) {
+                System.err.println("[AIToolAgent] Rejecting " + ticker + ": notional exceeds $1,050 cap");
+                return null;
+            }
+            trade.quantity = finalQuantity;
             
             // Entry time is NOW
             ZonedDateTime now = ZonedDateTime.now(NY);
@@ -5065,8 +5112,20 @@ public class AIToolAgent {
             // Store stop/limit in trade; enforce minimum 4% stop-loss distance
             double rawSL = decision.suggestedStopLoss;
             double minSL = entryPrice * (1.0 - MIN_STOP_LOSS_PCT / 100.0);
-            trade.stopLoss  = (rawSL <= 0 || entryPrice - rawSL < entryPrice - minSL) ? minSL : rawSL;
-            trade.takeProfit = decision.suggestedTakeProfit;
+            if ("SWING_SYSTEM".equals(agent.systemType) && decision.dailyAtr14 > 0) {
+                double stopDistance = Math.max(entryPrice * 0.035,
+                    Math.min(entryPrice * 0.055, 2.0 * decision.dailyAtr14));
+                trade.stopLoss = entryPrice - stopDistance;
+                trade.takeProfit = entryPrice + Math.max(stopDistance * 2.5, entryPrice * 0.06);
+            } else {
+                trade.stopLoss = (rawSL <= 0 || entryPrice - rawSL < entryPrice - minSL) ? minSL : rawSL;
+                trade.takeProfit = decision.suggestedTakeProfit;
+            }
+            if (!Double.isFinite(trade.stopLoss) || !Double.isFinite(trade.takeProfit)
+                    || trade.stopLoss <= 0 || trade.stopLoss >= entryPrice || trade.takeProfit <= entryPrice) {
+                System.err.println("[AIToolAgent] Rejecting " + ticker + ": invalid protective stop/take-profit prices");
+                return null;
+            }
 
             // Record sector
             trade.sector = LongTermCandidateFinder.getSectorForTicker(ticker);
@@ -5085,53 +5144,21 @@ public class AIToolAgent {
             // Execute real trade via TradingManager if enabled (Alpaca paper trading)
             if (tradingManagerInitialized && TradingManager.isRealTrading()) {
                 try {
-                    // Check if we already have an open position or pending order for this ticker
-                    boolean alreadyHasPosition = false;
-                    try {
-                        // Get the Alpaca client from TradingManager to check positions
-                        java.lang.reflect.Field alpacaClientField = TradingManager.class.getDeclaredField("alpacaClient");
-                        alpacaClientField.setAccessible(true);
-                        AlpacaTradingClient alpacaClient = (AlpacaTradingClient) alpacaClientField.get(null);
-                        
-                        if (alpacaClient != null) {
-                            // Check for existing position
-                            if (alpacaClient.hasPosition(ticker)) {
-                                System.out.println("[AIToolAgent] Skipping Alpaca BUY for " + ticker + 
-                                    " - already have open position");
-                                alreadyHasPosition = true;
-                            } else {
-                                // Check for pending orders
-                                List<JsonNode> orders = alpacaClient.getAllOrders();
-                                for (JsonNode order : orders) {
-                                    String status = order.path("status").asText();
-                                    String symbol = order.path("symbol").asText();
-                                    if (symbol.equals(ticker) && 
-                                        (status.equals("new") || status.equals("partially_filled") || status.equals("pending"))) {
-                                        System.out.println("[AIToolAgent] Skipping Alpaca BUY for " + ticker + 
-                                            " - already have pending order (status: " + status + ")");
-                                        alreadyHasPosition = true;
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    } catch (Exception checkEx) {
-                        System.err.println("[AIToolAgent] Error checking existing positions/orders: " + checkEx.getMessage());
-                        // Continue with order placement if check fails
+                    int maxPositions = "SWING_SYSTEM".equals(agent.systemType) ? SWING_MAX_POSITIONS : INTRADAY_MAX_POSITIONS;
+                    int maxPerSector = "SWING_SYSTEM".equals(agent.systemType) ? SWING_MAX_PER_SECTOR : INTRADAY_MAX_PER_SECTOR;
+                    var tradingManagerTrade = TradingManager.buy(ticker, entryPrice, agent.id, null, true,
+                        maxPositions, maxPerSector, trade.stopLoss, trade.takeProfit);
+                    if (tradingManagerTrade == null) {
+                        System.err.println("[AIToolAgent] Failed to place guarded Alpaca BUY order for " + ticker);
+                        return null;
                     }
-                    
-                    if (!alreadyHasPosition) {
-                        var tradingManagerTrade = TradingManager.buy(ticker, entryPrice, agent.id);
-                        if (tradingManagerTrade != null) {
-                            trade.alpacaOrderId = tradingManagerTrade.orderId;
-                            System.out.println("[AIToolAgent] Alpaca BUY order placed: " + ticker + 
-                                " | Order ID: " + trade.alpacaOrderId);
-                        } else {
-                            System.err.println("[AIToolAgent] Failed to place Alpaca BUY order for " + ticker);
-                        }
-                    }
+                    trade.quantity = tradingManagerTrade.quantity;
+                    trade.alpacaOrderId = tradingManagerTrade.orderId;
+                    System.out.println("[AIToolAgent] Alpaca BUY order placed: " + ticker +
+                        " | Order ID: " + trade.alpacaOrderId);
                 } catch (Exception e) {
                     System.err.println("[AIToolAgent] Alpaca BUY error for " + ticker + ": " + e.getMessage());
+                    return null;
                 }
             }
 
@@ -5235,6 +5262,7 @@ public class AIToolAgent {
 
             return trade;
         } catch (Exception e) {
+            System.err.println("[AIToolAgent] Trade execution failed for " + ticker + ": " + e.getMessage());
             return null;
         }
     }

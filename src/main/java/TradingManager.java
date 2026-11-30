@@ -14,11 +14,20 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.LocalDateTime;
+import java.time.LocalDate;
+import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReentrantLock;
 
 /**
  * TradingManager - Unified trading manager supporting both fake/test and real trading modes
@@ -42,6 +51,28 @@ public class TradingManager {
     // Default: "." for local Windows development
     // Docker/Railway: Set DATA_DIR environment variable to appropriate path (e.g., "/data")
     private static final String DATA_DIR = System.getenv().getOrDefault("DATA_DIR", ".");
+    private static final ZoneId NEW_YORK = ZoneId.of("America/New_York");
+    private static final double MAX_POSITION_NOTIONAL_USD = 1050.0;
+    private static final ReentrantLock TRADE_EXECUTION_LOCK = new ReentrantLock();
+    private static final Set<String> TRADED_TICKERS_TODAY = ConcurrentHashMap.newKeySet();
+    private static final Path TRADED_TICKERS_FILE = Paths.get(DATA_DIR, "traded-tickers-today.json");
+    private static final ActivePositionsStore BROKER_SNAPSHOT_STORE =
+        new ActivePositionsStore(Paths.get(DATA_DIR, "finder-cache", "alpaca-broker-snapshot.json"));
+    private static final ScheduledExecutorService ORDER_EXPIRY_EXECUTOR =
+        Executors.newScheduledThreadPool(2, r -> {
+            Thread thread = new Thread(r, "alpaca-order-expiry");
+            thread.setDaemon(true);
+            return thread;
+        });
+    private static String tradedTickersDate;
+    private static boolean tradedTickersStateValid = true;
+    private static volatile boolean orderExpirySweepStarted;
+
+    @JsonIgnoreProperties(ignoreUnknown = true)
+    private static class TradedTickersData {
+        public String date;
+        public Set<String> tickers = ConcurrentHashMap.newKeySet();
+    }
     
     static {
         // Try to find config file in multiple locations
@@ -249,6 +280,7 @@ public class TradingManager {
             }
             
             initialized = true;
+            startEntryOrderExpirySweep();
             System.out.println("[TradingManager] Initialized successfully in " + config.tradingMode + " mode");
             System.out.println("[TradingManager] Starting capital: $" + currentCapital);
             return true;
@@ -446,95 +478,131 @@ public class TradingManager {
         
         System.out.println("[TradingManager] Swing trade plan for " + symbol + ": " + plan.getSummary());
         
-        // Use limit order at signal candle close (or slight pullback)
-        double limitPrice = SwingRiskManager.calculateLimitBuyPrice(currentPrice, 0.5); // 0.5% pullback
-        
-        // Execute buy with calculated shares and limit order
-        TradeRecord trade = buy(symbol, limitPrice, strategy, (double) plan.shares, true);
-        
-        if (trade != null) {
-            // Override stop loss and take profit with SwingRiskManager values
-            trade.stopLossPrice = plan.stopLossPrice;
-            trade.takeProfitPrice = plan.takeProfitPrice;
-            
-            // Update bracket order if using real trading
-            if (isRealTrading() && alpacaClient != null && config.realTrading.useBracketOrders) {
-                try {
-                    // Cancel original order and place new bracket order
-                    if (trade.orderId != null) {
-                        alpacaClient.cancelOrder(trade.orderId);
-                    }
-                    
-                    double stopLossLimitPrice = Math.round((plan.stopLossPrice * 0.99) * 100.0) / 100.0;
-                    JsonNode alpacaOrder = alpacaClient.buyBracket(
-                        symbol,
-                        plan.shares,
-                        plan.takeProfitPrice,
-                        plan.stopLossPrice,
-                        stopLossLimitPrice
-                    );
-                    
-                    if (alpacaOrder != null) {
-                        trade.orderId = alpacaOrder.path("id").asText();
-                        trade.status = alpacaOrder.path("status").asText();
-                        System.out.println("[TradingManager] Swing bracket order placed: " + trade.orderId);
-                        sendDiscordNotification(buildBuyNotification(trade));
-                    }
-                } catch (Exception e) {
-                    System.err.println("[TradingManager] Failed to place swing bracket order: " + e.getMessage());
-                }
-            }
-        }
-        
-        return trade;
+        return buy(symbol, currentPrice, strategy, (double) plan.shares, true,
+            8, 2, plan.stopLossPrice, plan.takeProfitPrice);
     }
     
     /**
      * Execute a buy order with custom quantity and option to use limit order
      */
     public static TradeRecord buy(String symbol, double price, String strategy, Double customQuantity, boolean useLimitOrder) {
+        return buy(symbol, price, strategy, customQuantity, useLimitOrder,
+            isSwingStrategy(strategy) ? 8 : 5, isSwingStrategy(strategy) ? 2 : 1, null, null);
+    }
+
+    public static TradeRecord buy(String symbol, double price, String strategy, Double customQuantity,
+            boolean useLimitOrder, int maxOpenPositions, int maxPerSector,
+            Double suggestedStopLoss, Double suggestedTakeProfit) {
+        TRADE_EXECUTION_LOCK.lock();
+        try {
+            return buyUnderExecutionLock(symbol, price, strategy, customQuantity, useLimitOrder,
+                maxOpenPositions, maxPerSector, suggestedStopLoss, suggestedTakeProfit);
+        } finally {
+            TRADE_EXECUTION_LOCK.unlock();
+        }
+    }
+
+    private static TradeRecord buyUnderExecutionLock(String symbol, double price, String strategy,
+            Double customQuantity, boolean useLimitOrder, int maxOpenPositions, int maxPerSector,
+            Double suggestedStopLoss, Double suggestedTakeProfit) {
         if (!initialized) {
             System.err.println("[TradingManager] Not initialized");
             return null;
         }
-        
-        // Check if we already own this stock (only for real trading)
+        if (symbol == null || !symbol.trim().matches("[A-Za-z0-9.\\-]{1,16}")
+                || !Double.isFinite(price) || price <= 0) {
+            System.err.println("[TradingManager] Rejecting invalid buy symbol or price");
+            return null;
+        }
+        symbol = symbol.trim().toUpperCase();
+        loadTradedTickersForToday();
+        if (!tradedTickersStateValid) {
+            System.err.println("[TradingManager] Same-day trade guard is unavailable; refusing buy for " + symbol);
+            return null;
+        }
+        if (!AlpacaTradingClient.isRegularEntryTime()) {
+            System.err.println("[TradingManager] Buy blocked outside 09:45-16:00 ET: " + symbol);
+            return null;
+        }
+        if (TRADED_TICKERS_TODAY.contains(symbol)) {
+            System.err.println("[TradingManager] Already traded " + symbol + " today; duplicate buy rejected");
+            return null;
+        }
+
+        ActivePositionsStore.BrokerSnapshot brokerSnapshot = null;
         if (isRealTrading() && alpacaClient != null) {
-            List<String> ownedTickers = alpacaClient.getOwnedTickers();
-            if (ownedTickers.contains(symbol)) {
-                System.err.println("[TradingManager] Already own position in " + symbol + ", skipping buy");
-                sendDiscordNotification("⚠️ **BUY SKIPPED** - Already own position in " + symbol);
+            try {
+                brokerSnapshot = BROKER_SNAPSHOT_STORE.syncWithAlpaca(alpacaClient);
+                String candidateSector = sectorFor(symbol);
+                Set<String> occupiedSymbols = new java.util.HashSet<>();
+                Map<String, Integer> sectorCounts = new java.util.HashMap<>();
+                for (JsonNode position : brokerSnapshot.positions) {
+                    String heldSymbol = position.path("symbol").asText("").toUpperCase();
+                    if (Math.abs(position.path("qty").asDouble(0)) <= 0) continue;
+                    occupiedSymbols.add(heldSymbol);
+                    sectorCounts.merge(sectorFor(heldSymbol), 1, Integer::sum);
+                }
+                for (JsonNode order : brokerSnapshot.openOrders) {
+                    String orderedSymbol = order.path("symbol").asText("").toUpperCase();
+                    if (orderedSymbol.isEmpty()) continue;
+                    occupiedSymbols.add(orderedSymbol);
+                    if (!"buy".equalsIgnoreCase(order.path("side").asText())) continue;
+                    if (brokerSnapshot.positions.stream().noneMatch(p ->
+                            orderedSymbol.equalsIgnoreCase(p.path("symbol").asText())
+                                && Math.abs(p.path("qty").asDouble(0)) > 0)) {
+                        sectorCounts.merge(sectorFor(orderedSymbol), 1, Integer::sum);
+                    }
+                }
+                if (occupiedSymbols.contains(symbol)) {
+                    System.err.println("[TradingManager] Already held or ordered " + symbol + "; buy rejected");
+                    return null;
+                }
+                if (occupiedSymbols.size() >= maxOpenPositions) {
+                    System.err.println("[TradingManager] Position cap reached (" + occupiedSymbols.size() +
+                        "/" + maxOpenPositions + "); buy rejected for " + symbol);
+                    return null;
+                }
+                if (sectorCounts.getOrDefault(candidateSector, 0) >= maxPerSector) {
+                    System.err.println("[TradingManager] Sector cap reached for " + candidateSector +
+                        "; buy rejected for " + symbol);
+                    return null;
+                }
+            } catch (Exception e) {
+                System.err.println("[TradingManager] Broker position/order sync failed; refusing buy: " + e.getMessage());
                 return null;
             }
         }
-        
-        // Calculate quantity based on position size
-        double positionSize = customQuantity != null ? customQuantity : getPositionSize();
-        double quantity = positionSize / price;
-        
-        // Round to whole number for bracket orders (fractional orders have limitations with GTC)
-        if (isRealTrading() && config.realTrading.useBracketOrders) {
-            quantity = Math.floor(quantity);
-            if (quantity < 1) {
-                System.err.println("[TradingManager] Position size too small for at least 1 share");
-                return null;
-            }
+
+        double configuredNotional = customQuantity != null ? customQuantity * price : getPositionSize();
+        double limitPrice = roundPrice(price * 1.001);
+        int maxAllowedShares = (int) Math.floor(MAX_POSITION_NOTIONAL_USD / Math.max(price, limitPrice));
+        int calculatedShares = customQuantity != null
+            ? (int) Math.floor(customQuantity)
+            : (int) Math.floor(configuredNotional / price);
+        int finalQuantity = Math.min(calculatedShares, maxAllowedShares);
+        double positionSize = finalQuantity * price;
+        if (finalQuantity <= 0 || finalQuantity * Math.max(price, limitPrice) > MAX_POSITION_NOTIONAL_USD) {
+            System.err.println("[TradingManager] Buy rejected by $1,050 notional cap for " + symbol);
+            return null;
         }
-        
-        // Check capital limit
+        if (customQuantity == null) {
+            positionSize = Math.min(positionSize, configuredNotional);
+        }
+
         double currentCapital = getCurrentCapital();
         System.out.println("[TradingManager] Account status before buy: " + getAccountSummary());
-        if (positionSize > currentCapital) {
-            System.err.println("[TradingManager] Insufficient capital: need $" + positionSize + 
+        double orderNotional = finalQuantity * limitPrice;
+        if (orderNotional > currentCapital) {
+            System.err.println("[TradingManager] Insufficient capital: need $" + orderNotional +
                 ", have $" + currentCapital);
             sendDiscordNotification("❌ **BUY FAILED** - Insufficient capital for " + symbol + 
-                " (need $" + positionSize + ", have $" + currentCapital + ")");
+                " (need $" + orderNotional + ", have $" + currentCapital + ")");
             return null;
         }
         
-        TradeRecord trade = new TradeRecord(symbol, getTradingMode(), "BUY", quantity, price, strategy);
-        trade.stopLossPrice = calculateStopLossPrice(price, quantity);
-        trade.takeProfitPrice = calculateTakeProfitPrice(price);
+        TradeRecord trade = new TradeRecord(symbol, getTradingMode(), "BUY", finalQuantity, price, strategy);
+        trade.stopLossPrice = suggestedStopLoss != null ? suggestedStopLoss : calculateStopLossPrice(price, finalQuantity);
+        trade.takeProfitPrice = suggestedTakeProfit != null ? suggestedTakeProfit : calculateTakeProfitPrice(price);
         
         if (isRealTrading() && alpacaClient != null) {
             // Validate ticker before placing order
@@ -546,37 +614,26 @@ public class TradingManager {
             
             // Execute real trade via Alpaca
             try {
-                JsonNode alpacaOrder;
-                
-                if (config.realTrading.useBracketOrders) {
-                    // Use bracket order with TP and SL
-                    double stopLossLimitPrice = Math.round((trade.stopLossPrice * 0.99) * 100.0) / 100.0;
-                    alpacaOrder = alpacaClient.buyBracket(
-                        symbol,
-                        quantity,
-                        trade.takeProfitPrice,
-                        trade.stopLossPrice,
-                        stopLossLimitPrice // Stop-limit price slightly below stop price
-                    );
-                } else if (useLimitOrder) {
-                    // Use limit order at current price (or slightly below for better fill)
-                    double limitPrice = Math.round((price * 0.995) * 100.0) / 100.0; // 0.5% below current price
-                    alpacaOrder = alpacaClient.buyLimit(symbol, quantity, limitPrice);
-                } else {
-                    // Simple market order
-                    alpacaOrder = alpacaClient.buyMarket(symbol, quantity);
-                }
+                if (!reserveTickerForToday(symbol)) return null;
+                JsonNode alpacaOrder = alpacaClient.buyLimitBracket(
+                    symbol,
+                    finalQuantity,
+                    limitPrice,
+                    trade.takeProfitPrice,
+                    trade.stopLossPrice
+                );
                 
                 if (alpacaOrder != null) {
                     trade.orderId = alpacaOrder.path("id").asText();
                     trade.status = alpacaOrder.path("status").asText();
                     System.out.println("[TradingManager] Real BUY order placed: " + trade.orderId);
+                    scheduleOrderExpiry(trade.orderId);
                     
                     // Send Discord notification
                     sendDiscordNotification(buildBuyNotification(trade));
                 } else {
-                    trade.status = "FAILED";
                     sendDiscordNotification("❌ **BUY FAILED** - Alpaca returned null for " + symbol);
+                    return null;
                 }
             } catch (Exception e) {
                 trade.status = "FAILED";
@@ -588,9 +645,10 @@ public class TradingManager {
             }
         } else {
             // Fake trading - just record the trade
+            if (!reserveTickerForToday(symbol)) return null;
             trade.status = "FILLED";
             currentCapital -= positionSize;
-            System.out.println("[TradingManager] Fake BUY: " + symbol + " qty=" + quantity + " price=" + price);
+            System.out.println("[TradingManager] Fake BUY: " + symbol + " qty=" + finalQuantity + " price=" + price);
         }
         
         // Track the trade
@@ -598,6 +656,126 @@ public class TradingManager {
         tradeHistory.add(trade);
         
         return trade;
+    }
+
+    private static boolean isSwingStrategy(String strategy) {
+        if (strategy == null) return false;
+        String normalized = strategy.toUpperCase();
+        return normalized.contains("SWING") || normalized.startsWith("INST_")
+            || normalized.contains("QUALITY_GROWTH") || normalized.contains("FUND_MOMENTUM");
+    }
+
+    private static String sectorFor(String symbol) {
+        String sector = LongTermCandidateFinder.getSectorForTicker(symbol);
+        return sector == null || sector.isBlank() ? "UNKNOWN" : sector.trim().toUpperCase();
+    }
+
+    private static double roundPrice(double price) {
+        return Math.round(price * 100.0) / 100.0;
+    }
+
+    private static synchronized void loadTradedTickersForToday() {
+        String today = LocalDate.now(NEW_YORK).toString();
+        if (today.equals(tradedTickersDate)) return;
+        TRADED_TICKERS_TODAY.clear();
+        tradedTickersDate = today;
+        tradedTickersStateValid = true;
+        try {
+            if (java.nio.file.Files.exists(TRADED_TICKERS_FILE)) {
+                TradedTickersData data = new ObjectMapper().readValue(TRADED_TICKERS_FILE.toFile(), TradedTickersData.class);
+                if (today.equals(data.date) && data.tickers != null) {
+                    data.tickers.forEach(ticker -> TRADED_TICKERS_TODAY.add(ticker.toUpperCase()));
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[TradingManager] Could not load same-day trade guard: " + e.getMessage());
+            tradedTickersStateValid = false;
+        }
+    }
+
+    private static synchronized boolean reserveTickerForToday(String symbol) {
+        loadTradedTickersForToday();
+        if (!tradedTickersStateValid) return false;
+        if (TRADED_TICKERS_TODAY.contains(symbol.toUpperCase())) return false;
+        TRADED_TICKERS_TODAY.add(symbol.toUpperCase());
+        try {
+            Path parent = TRADED_TICKERS_FILE.getParent();
+            if (parent != null) java.nio.file.Files.createDirectories(parent);
+            TradedTickersData data = new TradedTickersData();
+            data.date = tradedTickersDate;
+            data.tickers = new java.util.HashSet<>(TRADED_TICKERS_TODAY);
+            new ObjectMapper().writerWithDefaultPrettyPrinter().writeValue(TRADED_TICKERS_FILE.toFile(), data);
+            return true;
+        } catch (Exception e) {
+            System.err.println("[TradingManager] Could not persist same-day trade guard: " + e.getMessage());
+            tradedTickersStateValid = false;
+            return false;
+        }
+    }
+
+    public static AlpacaTradingClient getAlpacaClient() {
+        return initialized && isRealTrading() ? alpacaClient : null;
+    }
+
+    public static boolean refreshBrokerSnapshot() {
+        if (!initialized || !isRealTrading() || alpacaClient == null) return true;
+        try {
+            BROKER_SNAPSHOT_STORE.syncWithAlpaca(alpacaClient);
+            return true;
+        } catch (Exception e) {
+            System.err.println("[TradingManager] Broker snapshot refresh failed: " + e.getMessage());
+            return false;
+        }
+    }
+
+    private static void scheduleOrderExpiry(String orderId) {
+        ORDER_EXPIRY_EXECUTOR.schedule(() -> expireEntryOrder(orderId), 20, TimeUnit.MINUTES);
+    }
+
+    private static void startEntryOrderExpirySweep() {
+        if (orderExpirySweepStarted) return;
+        orderExpirySweepStarted = true;
+        ORDER_EXPIRY_EXECUTOR.scheduleAtFixedRate(
+            TradingManager::cancelStaleEntryOrders, 0, 1, TimeUnit.MINUTES);
+    }
+
+    private static void cancelStaleEntryOrders() {
+        if (alpacaClient == null || !alpacaClient.isInitialized()) return;
+        try {
+            Instant expiryCutoff = Instant.now().minus(Duration.ofMinutes(20));
+            for (JsonNode order : alpacaClient.getOpenOrdersOrThrow()) {
+                if (!order.path("client_order_id").asText("").startsWith("mystocks-entry-")) continue;
+                String createdAt = order.path("created_at").asText("");
+                if (createdAt.isEmpty()) continue;
+                Instant submittedAt = Instant.parse(createdAt);
+                if (submittedAt.isBefore(expiryCutoff)) {
+                    String orderId = order.path("id").asText("");
+                    if (!orderId.isEmpty() && !alpacaClient.cancelOrder(orderId)) {
+                        System.err.println("[TradingManager] Failed to cancel stale entry order " + orderId);
+                    }
+                }
+            }
+        } catch (Exception e) {
+            System.err.println("[TradingManager] Stale entry-order sweep failed: " + e.getMessage());
+        }
+    }
+
+    private static void expireEntryOrder(String orderId) {
+        if (alpacaClient == null) return;
+        try {
+            JsonNode order = alpacaClient.getOrderOrThrow(orderId);
+            String status = order.path("status").asText("");
+            if (!Set.of("new", "accepted", "pending_new", "partially_filled", "accepted_for_bidding")
+                    .contains(status)) return;
+            if (alpacaClient.cancelOrder(orderId)) return;
+            System.err.println("[TradingManager] Failed to cancel expired entry order " + orderId + "; retrying");
+        } catch (Exception e) {
+            if (e.getMessage() != null && e.getMessage().startsWith("HTTP 404:")) return;
+            System.err.println("[TradingManager] Could not verify expired entry order " +
+                orderId + ": " + e.getMessage());
+            if (alpacaClient.cancelOrder(orderId)) return;
+        }
+        ORDER_EXPIRY_EXECUTOR.schedule(() -> expireEntryOrder(orderId), 1, TimeUnit.MINUTES);
     }
     
     /**
@@ -620,13 +798,16 @@ public class TradingManager {
                 if (alpacaOrder != null) {
                     trade.orderId = alpacaOrder.path("id").asText();
                     trade.status = alpacaOrder.path("status").asText();
-                    System.out.println("[TradingManager] Real SELL order placed: " + trade.orderId);
+                    trade.quantity = alpacaOrder.path("qty").asDouble(quantity);
+                    System.out.println("[TradingManager] Real SELL order placed: " + trade.orderId +
+                        " | qty=" + trade.quantity);
                     
                     // Send Discord notification
                     sendDiscordNotification(buildSellNotification(trade));
                 } else {
                     trade.status = "FAILED";
                     sendDiscordNotification("❌ **SELL FAILED** - Alpaca returned null for " + symbol);
+                    return null;
                 }
             } catch (Exception e) {
                 trade.status = "FAILED";
@@ -657,7 +838,8 @@ public class TradingManager {
         
         if (isRealTrading() && alpacaClient != null) {
             try {
-                alpacaClient.closePosition(trade.symbol);
+                JsonNode closeOrder = alpacaClient.closePosition(trade.symbol);
+                if (closeOrder == null) return false;
                 sendDiscordNotification(buildCloseNotification(trade, reason));
             } catch (Exception e) {
                 System.err.println("[TradingManager] Failed to close position: " + e.getMessage());
