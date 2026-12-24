@@ -61,7 +61,7 @@ public class AIToolAgent {
     private static final int INTRADAY_MAX_PER_SECTOR   = 1;   // Intraday system: 1 position per sector
     
     // Legacy constants (deprecated - use system-specific limits above)
-    private static final int MAX_OPEN_POSITIONS_TOTAL  = 8;   // global cap: max open trades (increased from 5 to allow MASTER_7 more room)
+    private static final int MAX_OPEN_POSITIONS_TOTAL  = SWING_MAX_POSITIONS + INTRADAY_MAX_POSITIONS;
     private static final int MAX_OPEN_PER_SECTOR        = 1;   // max simultaneous positions in the same sector (increased to 2 when regime is HEALTHY)
     
     private static final double MIN_STOP_LOSS_PCT       = 3.0; // minimum stop-loss distance (%)
@@ -72,7 +72,8 @@ public class AIToolAgent {
     enum RegimeLevel {
         HEALTHY,    // SPY above 20MA and change > -1%  → full position (100%)
         WEAK,       // Mixed signals                    → half position (50%)
-        VERY_WEAK   // SPY below 20MA and change ≤ -2% → no trades
+        VERY_WEAK,  // SPY below 20MA and change ≤ -2% → no trades
+        UNKNOWN     // Stale or unavailable market data → no new trades
     }
     
     // Number of random stocks each agent analyzes per run
@@ -88,9 +89,8 @@ public class AIToolAgent {
     // Track which agents we've already notified about (to avoid spam)
     private static final Set<String> notifiedWinningAgents = ConcurrentHashMap.newKeySet();
     
-    // Track rejected signals with timestamps for cooldown (48-72 hours)
-    private static final Map<String, Long> rejectedSignalTimestamps = new ConcurrentHashMap<>();
-    private static final long SIGNAL_COOLDOWN_MS = 60 * 60 * 1000; // 48 hours in milliseconds
+    private static final long SIGNAL_COOLDOWN_MS = TimeUnit.HOURS.toMillis(48);
+    private static final boolean INTRADAY_ENTRIES_ENABLED = false;
     
     // Track full details of rejected signals for analysis
     private static final List<RejectedSignal> rejectedSignalsLog = new CopyOnWriteArrayList<>();
@@ -184,10 +184,14 @@ public class AIToolAgent {
     }
 
     // Market regime state — updated by checkMarketRegime() on every scan and every 30-min standalone check
-    static volatile RegimeLevel lastKnownRegime    = RegimeLevel.HEALTHY;
+    static volatile RegimeLevel lastKnownRegime    = RegimeLevel.UNKNOWN;
     static volatile String      lastRegimeDetail   = "";      // e.g. "SPY $540.00 | SMA20=$548.00 | Change=-2.3%"
     static volatile int         lastScanSignalCount = 0;      // signals found in the last scan (before regime filter)
     static volatile String      lastRegimeCheckTime = null;   // formatted HH:mm z of last check
+    private static volatile long lastRegimeDataTimeMs;
+    private static volatile Boolean lastRegimeAboveSma20;
+    private static final long REGIME_MAX_AGE_MS = TimeUnit.MINUTES.toMillis(30);
+    private static final double REGIME_SMA_HYSTERESIS_PCT = 0.10;
     private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r);
         t.setDaemon(true);
@@ -250,6 +254,7 @@ public class AIToolAgent {
         public String entryType = "AUTO"; // AUTO, EARLY_BREAKOUT, RETEST_BREAKOUT, TREND_CONTINUATION
         public String dataSource; // TOP_GAINERS_LOSERS, RANDOM, etc.
         public boolean disabled = false; // true = skip this strategy (e.g. intraday strategies disabled for swing mode)
+        public boolean shadowMode = false;
         public int maxOpenTrades = 5;  // max concurrent open positions for this agent (portfolio manager)
         public int maxPerSector  = 2;  // max concurrent positions in the same sector
         public int stocksPerVariant = 2;  // max stocks to select per variant
@@ -552,12 +557,23 @@ public class AIToolAgent {
         public static final int MAX_WAIT_SCANS = 3; // expire after 3 scans if trigger never fires
     }
 
+    public static class SignalCooldown {
+        public String ticker;
+        public String agentId;
+        public double entryPrice;
+        public long createdAtEpochMs;
+    }
+
     public static class AgentSystemState {
         public Map<String, AgentConfig> agents = new ConcurrentHashMap<>();
         public Map<String, List<Trade>> tradeHistory = new ConcurrentHashMap<>();
         public Map<String, AgentPerformance> performance = new ConcurrentHashMap<>();
         public List<PendingSignal> pendingSignals = new CopyOnWriteArrayList<>(); // Watchlist: scored signals waiting for trigger
+        public List<SignalCooldown> signalCooldowns = new CopyOnWriteArrayList<>();
         public String lastRunTime;
+        public String lastRunStartedAt;
+        public String lastHeartbeatTime;
+        public String lastRunStatus;
         public boolean running = false;
         public String currentAgent;
         public int runCount = 0;
@@ -606,6 +622,7 @@ public class AIToolAgent {
                 systemState = new AgentSystemState();
             }
             loadAllAgents();
+            reconcileTrackedPositions("startup");
             loadRecommendations();
             loadRejectedSignals(); // Load rejected signals log for analysis
             LongTermCandidateFinder.loadRSCache(); // warm up RS cache from last scan (eliminates cold-start penalty)
@@ -666,9 +683,13 @@ public class AIToolAgent {
                             sendDiscord("⚠️ **Market Regime Changed: WEAK**\n" +
                                 "SPY shows mixed signals. Position sizes reduced to 50%.\n" +
                                 (detail.isEmpty() ? "" : detail));
-                        } else {
+                        } else if (newRegime == RegimeLevel.HEALTHY) {
                             sendDiscord("✅ **Market Regime Recovered: HEALTHY**\n" +
                                 "SPY is back above 20-day MA. Normal trading resumed.\n" +
+                                (detail.isEmpty() ? "" : detail));
+                        } else {
+                            sendDiscord("⛔ **Market Regime Unknown**\n" +
+                                "SPY market data is unavailable or stale. New trades are blocked.\n" +
                                 (detail.isEmpty() ? "" : detail));
                         }
                     }
@@ -910,11 +931,11 @@ public class AIToolAgent {
     }
 
     private static void scheduleEndOfDayCleanup() {
-        // Calculate delay until 4:30 PM ET (30 minutes after market close)
+        // Close intraday positions before the regular session ends.
         ZonedDateTime now = ZonedDateTime.now(NY);
-        ZonedDateTime nextCleanup = now.withHour(16).withMinute(30).withSecond(0).withNano(0);
+        ZonedDateTime nextCleanup = now.withHour(15).withMinute(45).withSecond(0).withNano(0);
         
-        // If we're past 4:30 PM today, schedule for tomorrow
+        // If we're past today's close window, schedule for tomorrow.
         if (now.isAfter(nextCleanup)) {
             nextCleanup = nextCleanup.plusDays(1);
         }
@@ -1060,7 +1081,17 @@ public class AIToolAgent {
     public static void closeOpenPositions() {
         System.out.println("[AIToolAgent] Closing all OPEN positions at end of day...");
         writeScanLog("════════════════════════════════════════");
-        writeScanLog("[EOD CLOSE START] Closing all OPEN positions at 4:30 PM ET");
+        writeScanLog("[EOD CLOSE START] Processing intraday exits before 4:00 PM ET");
+
+        if (tradingManagerInitialized && TradingManager.isRealTrading()
+                && !TradingManager.refreshBrokerSnapshot()) {
+            writeScanLog("[EOD ABORT] Broker position/order refresh failed; no tracked positions will be closed");
+            return;
+        }
+        if (!reconcileTrackedPositions("EOD")) {
+            writeScanLog("[EOD ABORT] Broker position reconciliation failed; no tracked positions will be closed");
+            return;
+        }
         
         int closedCount = 0;
         int winCount = 0;
@@ -1076,29 +1107,84 @@ public class AIToolAgent {
                     if (!"OPEN".equals(trade.status)) {
                         continue; // Skip already closed trades
                     }
+
+                    AgentConfig agentConfig = systemState.agents.get(agentId);
+                    boolean intradaySystem = agentConfig != null
+                        ? "INTRADAY_SYSTEM".equals(agentConfig.systemType)
+                        : "INTRADAY_SYSTEM".equals(assignSystemType(agentId));
+                    boolean realIntradayPosition = intradaySystem && tradingManagerInitialized
+                        && TradingManager.isRealTrading();
+                    if (realIntradayPosition && (trade.alpacaOrderId == null || trade.alpacaOrderId.isBlank())) {
+                        writeScanLog("[EOD INTRADAY EXIT FAILED] " + trade.ticker + " | " + agentId
+                            + " — missing Alpaca order link; position remains open");
+                        continue;
+                    }
                     if (tradingManagerInitialized && TradingManager.isRealTrading()
                             && trade.alpacaOrderId != null && !AlpacaTradingClient.isRegularMarketTime()) {
                         writeScanLog("[EOD SKIP] " + trade.ticker +
-                            " | real position remains open; refusing after-hours market liquidation");
+                            " | " + agentId + " | real position remains open; refusing outside regular market hours");
                         continue;
                     }
                     
                     try {
                         // Fetch current price for this ticker
                         DataFetcher.setTicker(trade.ticker);
-                        String json = DataFetcher.fetchStockData();
-                        List<Double> prices = PriceJsonParser.extractClosingPrices(json);
+                        String json = intradaySystem ? null : DataFetcher.fetchStockData();
+                        List<Double> prices = json == null ? List.of()
+                            : PriceJsonParser.extractClosingPrices(json);
                         
-                        if (prices == null || prices.isEmpty()) {
+                        if (!intradaySystem && (prices == null || prices.isEmpty())) {
                             System.err.println("[AIToolAgent] Could not fetch price for " + trade.ticker + ", skipping close");
                             writeScanLog("[EOD FETCH FAIL] " + trade.ticker + " | " + agentId + " — no price data");
                             continue;
                         }
                         
-                        double currentPrice = prices.get(prices.size() - 1);
+                        double currentPrice = intradaySystem ? 0 : prices.get(prices.size() - 1);
+                        double priorExitPrice = trade.exitPrice;
+                        String priorExitTime = trade.exitTime;
+                        double priorProfitLoss = trade.profitLoss;
+                        double priorProfitLossPct = trade.profitLossPct;
+                        String priorCloseReason = trade.closeReason;
+                        if (intradaySystem) {
+                            double quotePrice;
+                            if (realIntradayPosition) {
+                                AlpacaTradingClient alpacaClient = TradingManager.getAlpacaClient();
+                                quotePrice = alpacaClient == null ? 0 : alpacaClient.getCurrentPrice(trade.ticker);
+                            } else {
+                                String quoteJson = DataFetcher.fetchGlobalQuote(trade.ticker);
+                                quotePrice = quoteJson == null ? 0
+                                    : parseGlobalQuoteField(quoteJson, "05. price");
+                            }
+                            if (quotePrice <= 0 || !Double.isFinite(quotePrice)) {
+                                writeScanLog("[EOD INTRADAY EXIT FAILED] " + trade.ticker + " | " + agentId
+                                    + " — no valid current quote; position remains open");
+                                continue;
+                            }
+                            currentPrice = quotePrice;
+                            if (tradingManagerInitialized && TradingManager.isRealTrading()
+                                    && trade.alpacaOrderId != null) {
+                                TradingManager.TradeRecord sell = TradingManager.sell(
+                                    trade.ticker, trade.quantity, currentPrice, "INTRADAY_EOD");
+                                if (sell == null || "FAILED".equalsIgnoreCase(sell.status)) {
+                                    writeScanLog("[EOD INTRADAY EXIT FAILED] " + trade.ticker + " | " + agentId
+                                        + " — guarded broker sell failed; position remains open");
+                                    continue;
+                                }
+                            }
+                            trade.exitPrice = currentPrice;
+                            trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+                            trade.profitLoss = (currentPrice - trade.entryPrice) * trade.quantity;
+                            trade.profitLossPct = trade.entryPrice > 0
+                                ? ((currentPrice - trade.entryPrice) / trade.entryPrice) * 100 : 0;
+                            trade.status = trade.profitLoss >= 0 ? "CLOSED_WIN" : "CLOSED_LOSS";
+                            trade.closeReason = "INTRADAY_EOD";
+                            writeScanLog(String.format("[EOD INTRADAY EXIT] %s | %s | quote=$%.2f | P/L=$%+.2f",
+                                trade.ticker, agentId, currentPrice, trade.profitLoss));
+                        }
                         
                         // Also fetch today's high for partial exit simulation
-                        List<Double> highPricesEOD = PriceJsonParser.extractHighPrices(json);
+                        List<Double> highPricesEOD = json == null ? List.of()
+                            : PriceJsonParser.extractHighPrices(json);
                         double todayHigh = (highPricesEOD != null && !highPricesEOD.isEmpty())
                             ? highPricesEOD.get(highPricesEOD.size() - 1) : currentPrice;
                         
@@ -1106,37 +1192,16 @@ public class AIToolAgent {
                         trade.exitPrice = currentPrice;
                         trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
                         
-                        // Execute real sell via TradingManager if enabled (Alpaca paper trading)
-                        if (tradingManagerInitialized && TradingManager.isRealTrading() && trade.alpacaOrderId != null) {
-                            if (AlpacaTradingClient.isRegularMarketTime()) {
-                                try {
-                                    var tradingManagerTrade = TradingManager.sell(trade.ticker, trade.quantity, currentPrice, "EOD_CLOSE");
-                                    if (tradingManagerTrade != null) {
-                                        System.out.println("[AIToolAgent] Alpaca SELL order placed: " + trade.ticker +
-                                            " | Order ID: " + tradingManagerTrade.orderId);
-                                    } else {
-                                        System.err.println("[AIToolAgent] Failed to place Alpaca SELL order for " + trade.ticker);
-                                    }
-                                } catch (Exception e) {
-                                    System.err.println("[AIToolAgent] Alpaca SELL error for " + trade.ticker + ": " + e.getMessage());
-                                }
-                            } else {
-                                System.out.println("[AIToolAgent] Skipping after-hours Alpaca EOD sell for " +
-                                    trade.ticker + " to avoid queueing a pre-market liquidation");
-                            }
-                        }
-                        
                         // === PARTIAL EXIT AT 1R (if agent has partialExitAt1R: true) ===
                         // Sell 50% at 1R profit, move stop to break-even, trail the rest
-                        boolean partialExit1RUsed = false;
-                        AgentConfig agentCfg = systemState.agents.get(agentId);
-                        if (agentCfg != null && getBooleanRisk(agentCfg, "partialExitAt1R", false)
+                        boolean eodExitHandled = intradaySystem;
+                        if (!intradaySystem && agentConfig != null && getBooleanRisk(agentConfig, "partialExitAt1R", false)
                                 && currentPrice > trade.stopLoss) {
                             double stopDistance = trade.entryPrice - trade.stopLoss;
                             double oneRTarget = trade.entryPrice + stopDistance;
                             if (stopDistance > 0 && todayHigh >= oneRTarget) {
-                                double partialPct = getDoubleRisk(agentCfg, "partialExitPct", 50.0) / 100.0;
-                                boolean breakEven = getBooleanRisk(agentCfg, "breakEvenAfterPartial", true);
+                                double partialPct = getDoubleRisk(agentConfig, "partialExitPct", 50.0) / 100.0;
+                                boolean breakEven = getBooleanRisk(agentConfig, "breakEvenAfterPartial", true);
                                 // First leg: 50% exits at 1R price
                                 double partialQty = trade.quantity * partialPct;
                                 double partialProfit = (oneRTarget - trade.entryPrice) * partialQty;
@@ -1151,7 +1216,7 @@ public class AIToolAgent {
                                 trade.profitLossPct = (trade.profitLoss / (trade.entryPrice * trade.quantity)) * 100;
                                 trade.status = trade.profitLoss >= 0 ? "CLOSED_WIN" : "CLOSED_LOSS";
                                 trade.closeReason = "PARTIAL_1R";
-                                partialExit1RUsed = true;
+                                eodExitHandled = true;
                                 System.out.println("[AIToolAgent] PARTIAL_1R: " + trade.ticker +
                                     " 1R=$" + String.format("%.2f", oneRTarget) +
                                     " EOD=$" + String.format("%.2f", currentPrice) +
@@ -1163,7 +1228,7 @@ public class AIToolAgent {
                             }
                         }
                         
-                        if (!partialExit1RUsed) {
+                        if (!eodExitHandled) {
                             AgentConfig agentCfgEod = systemState.agents.get(agentId);
                             int maxHold  = agentCfgEod != null ? (int) getDoubleRisk(agentCfgEod, "maxHoldDays", 7.0) : 7;
                             int holdDays = calcHoldDays(trade.entryTime);
@@ -1227,6 +1292,26 @@ public class AIToolAgent {
                             trade.profitLoss    = priceChange * trade.quantity;
                             trade.profitLossPct = (priceChange / trade.entryPrice) * 100;
                         }
+
+                        if (!intradaySystem && trade.status.startsWith("CLOSED")
+                                && tradingManagerInitialized && TradingManager.isRealTrading()
+                                && trade.alpacaOrderId != null) {
+                            TradingManager.TradeRecord sell = TradingManager.sell(
+                                trade.ticker, trade.quantity, trade.exitPrice, trade.closeReason);
+                            if (sell == null || "FAILED".equalsIgnoreCase(sell.status)) {
+                                trade.status = "OPEN";
+                                trade.exitPrice = priorExitPrice;
+                                trade.exitTime = priorExitTime;
+                                trade.profitLoss = priorProfitLoss;
+                                trade.profitLossPct = priorProfitLossPct;
+                                trade.closeReason = priorCloseReason;
+                                writeScanLog("[EOD SELL FAILED] " + trade.ticker + " | " + agentId
+                                    + " — guarded broker sell failed; tracked position remains open");
+                                continue;
+                            }
+                            System.out.println("[AIToolAgent] Alpaca SELL order placed: " + trade.ticker +
+                                " | Order ID: " + sell.orderId);
+                        }
                         
                         // Log the trade close
                         logTradeClosed(trade);
@@ -1267,6 +1352,24 @@ public class AIToolAgent {
             saveState();
         }
         
+        int remainingIntradayPositions = 0;
+        synchronized (LOCK) {
+            for (Map.Entry<String, List<Trade>> entry : systemState.tradeHistory.entrySet()) {
+                AgentConfig agentConfig = systemState.agents.get(entry.getKey());
+                boolean intraday = agentConfig != null
+                    ? "INTRADAY_SYSTEM".equals(agentConfig.systemType)
+                    : "INTRADAY_SYSTEM".equals(assignSystemType(entry.getKey()));
+                if (intraday) {
+                    remainingIntradayPositions += (int) entry.getValue().stream()
+                        .filter(t -> "OPEN".equals(t.status)).count();
+                }
+            }
+        }
+        if (remainingIntradayPositions > 0) {
+            writeScanLog("[EOD INTRADAY REMAINING] " + remainingIntradayPositions
+                + " position(s) are still open; see preceding exit failure/skip logs");
+        }
+
         // Log summary
         writeScanLog(String.format("[EOD SUMMARY] Closed: %d | Wins: %d | Losses: %d | Total P/L: $%+.2f",
             closedCount, winCount, lossCount, totalPL));
@@ -1288,6 +1391,67 @@ public class AIToolAgent {
         }
         
         System.out.println("[AIToolAgent] End of day close complete: " + closedCount + " positions closed");
+    }
+
+    private static boolean reconcileTrackedPositions(String stage) {
+        if (!tradingManagerInitialized || !TradingManager.isRealTrading()) return true;
+        AlpacaTradingClient client = TradingManager.getAlpacaClient();
+        if (client == null) {
+            writeScanLog("[POSITION RECONCILE][" + stage + "] broker client unavailable");
+            return false;
+        }
+        try {
+            Map<String, Double> brokerQuantities = new HashMap<>();
+            for (JsonNode position : client.getOpenPositionsOrThrow()) {
+                String symbol = position.path("symbol").asText("").trim().toUpperCase(Locale.ROOT);
+                double quantity = position.path("qty").asDouble(0);
+                if (!symbol.isEmpty() && Double.isFinite(quantity) && quantity > 0) {
+                    brokerQuantities.put(symbol, quantity);
+                }
+            }
+
+            Map<String, Double> trackedQuantities = new HashMap<>();
+            Set<String> seenAlpacaOrders = new HashSet<>();
+            boolean deduplicated = false;
+            synchronized (LOCK) {
+                for (Map.Entry<String, List<Trade>> entry : systemState.tradeHistory.entrySet()) {
+                    for (Trade trade : entry.getValue()) {
+                        if (!"OPEN".equals(trade.status)) continue;
+                        if (trade.alpacaOrderId != null && !trade.alpacaOrderId.isBlank()
+                                && !seenAlpacaOrders.add(trade.alpacaOrderId)) {
+                            trade.status = "DUPLICATE";
+                            trade.closeReason = "DUPLICATE_ALPACA_ORDER";
+                            deduplicated = true;
+                            writeScanLog("[POSITION RECONCILE][" + stage + "] duplicate local trade "
+                                + trade.ticker + " | " + entry.getKey() + " | order=" + trade.alpacaOrderId
+                                + " — excluded from active tracking");
+                            continue;
+                        }
+                        trackedQuantities.merge(trade.ticker.toUpperCase(Locale.ROOT), trade.quantity, Double::sum);
+                    }
+                }
+                if (deduplicated) saveState();
+            }
+
+            Set<String> symbols = new HashSet<>(trackedQuantities.keySet());
+            symbols.addAll(brokerQuantities.keySet());
+            for (String symbol : symbols) {
+                double tracked = trackedQuantities.getOrDefault(symbol, 0.0);
+                double broker = brokerQuantities.getOrDefault(symbol, 0.0);
+                if (Math.abs(tracked - broker) > 0.001) {
+                    writeScanLog("[POSITION RECONCILE][" + stage + "] MISMATCH " + symbol
+                        + " | tracked=" + String.format("%.4f", tracked)
+                        + " | Alpaca=" + String.format("%.4f", broker)
+                        + " — no automatic P/L/status change");
+                }
+            }
+            writeScanLog("[POSITION RECONCILE][" + stage + "] tracked symbols="
+                + trackedQuantities.size() + " | Alpaca open symbols=" + brokerQuantities.size());
+            return true;
+        } catch (Exception e) {
+            writeScanLog("[POSITION RECONCILE][" + stage + "] failed: " + e.getMessage());
+            return false;
+        }
     }
     
     /**
@@ -1556,6 +1720,8 @@ public class AIToolAgent {
             sb.append("⛔ **Market regime: very weak** — No trades executed to protect capital\n");
         } else if (regime == RegimeLevel.WEAK) {
             sb.append("⚠️ **Market regime: weak** — Position size reduced to 50%\n");
+        } else if (regime == RegimeLevel.UNKNOWN) {
+            sb.append("⛔ **Market regime: unknown** — New trades blocked until fresh data is available\n");
         }
         sb.append("━━━━━━━━━━━━━━━━━━━━\n");
         String[] medals = {"🥇", "🥈", "🥉", "4️⃣", "5️⃣"};
@@ -1675,6 +1841,16 @@ public class AIToolAgent {
         }
         return count;
     }
+
+    public static Map<String, Integer> getPositionSlotUsage() {
+        return Map.of(
+            "swingOpen", countOpenPositionsForSystem("SWING_SYSTEM"),
+            "swingLimit", SWING_MAX_POSITIONS,
+            "intradayOpen", countOpenPositionsForSystem("INTRADAY_SYSTEM"),
+            "intradayLimit", INTRADAY_MAX_POSITIONS,
+            "globalLimit", MAX_OPEN_POSITIONS_TOTAL
+        );
+    }
     
     /** Count total OPEN positions across ALL agents (legacy - uses tradeHistory). */
     private static int countAllOpenPositions() {
@@ -1705,8 +1881,21 @@ public class AIToolAgent {
     private static int countOpenPositionsForSystem(String systemType) {
         if (systemType == null) return 0;
         ActivePositionsStore store = "SWING_SYSTEM".equals(systemType) ? swingPositionsStore : intradayPositionsStore;
-        if (store == null) return 0;
-        return store.load().positions.size();
+        int storeCount = store == null ? 0 : store.load().positions.size();
+        int historyCount = 0;
+        synchronized (LOCK) {
+            if (systemState != null && systemState.tradeHistory != null) {
+                for (Map.Entry<String, List<Trade>> entry : systemState.tradeHistory.entrySet()) {
+                    AgentConfig agent = systemState.agents == null ? null : systemState.agents.get(entry.getKey());
+                    String agentSystem = agent == null ? assignSystemType(entry.getKey()) : agent.systemType;
+                    if (!systemType.equals(agentSystem)) continue;
+                    for (Trade trade : entry.getValue()) {
+                        if ("OPEN".equals(trade.status)) historyCount++;
+                    }
+                }
+            }
+        }
+        return Math.max(storeCount, historyCount);
     }
 
     /** Count OPEN positions per sector for a specific system. */
@@ -2018,6 +2207,7 @@ public class AIToolAgent {
                 
                 agent.entryType = v.path("entryType").asText("AUTO");
                 agent.disabled = v.path("disabled").asBoolean(false);
+                agent.shadowMode = v.path("shadowMode").asBoolean(false);
 
                 if (!agent.id.isEmpty()) {
                     systemState.agents.put(agent.id, agent);
@@ -2065,6 +2255,8 @@ public class AIToolAgent {
                         agent.codeVersion = root.path("codeVersion").asText(null);
                         agent.lockedByUser = root.path("lockedByUser").asText(null);
                         agent.masterStrategy = root.path("masterStrategy").asBoolean(false);
+                        agent.disabled = root.path("disabled").asBoolean(false);
+                        agent.shadowMode = root.path("shadowMode").asBoolean(false);
                         agent.strategyType = root.path("strategyType").asText(null);
                         
                         JsonNode ef = root.get("entryFilters");
@@ -2110,6 +2302,32 @@ public class AIToolAgent {
         }
     }
 
+    private static void markRunStarted(String status) {
+        synchronized (LOCK) {
+            long now = System.currentTimeMillis();
+            String timestamp = Instant.ofEpochMilli(now).atZone(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+            systemState.lastRunStartedAt = timestamp;
+            systemState.lastHeartbeatTime = timestamp;
+            systemState.lastRunStatus = status;
+            lastHeartbeatPersistEpochMs = now;
+            saveState();
+        }
+    }
+
+    private static void markScanHeartbeat(String ticker, String status) {
+        synchronized (LOCK) {
+            String timestamp = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+            systemState.lastHeartbeatTime = timestamp;
+            systemState.lastRunStatus = status;
+            if (ticker != null) runCurrentTicker = ticker;
+            long now = System.currentTimeMillis();
+            if (now - lastHeartbeatPersistEpochMs >= TimeUnit.SECONDS.toMillis(30)) {
+                lastHeartbeatPersistEpochMs = now;
+                saveState();
+            }
+        }
+    }
+
     public static void runAllAgents() {
         boolean alreadyRunning = false;
         synchronized (LOCK) {
@@ -2121,6 +2339,7 @@ public class AIToolAgent {
             } else {
                 systemState.running = true;
                 systemState.runCount++;
+                systemState.lastRunStatus = "RUNNING";
                 // AlphaPoint AI: Reset signal counter for new run
                 signalsSentThisRun = 0;
                 currentRunNumber = systemState.runCount;
@@ -2130,6 +2349,7 @@ public class AIToolAgent {
             System.out.println("[AIToolAgent] Already running, skipping...");
             return;
         }
+        markRunStarted("RUNNING");
 
         try {
             // Reset RS cache daily to ensure fresh technical indicators
@@ -2163,11 +2383,14 @@ public class AIToolAgent {
             
         } catch (Exception e) {
             System.err.println("[AIToolAgent] Run error: " + e.getMessage());
+            synchronized (LOCK) { systemState.lastRunStatus = "FAILED"; }
             e.printStackTrace();
         } finally {
             synchronized (LOCK) {
                 systemState.running = false;
                 systemState.lastRunTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                systemState.lastHeartbeatTime = systemState.lastRunTime;
+                if (!"FAILED".equals(systemState.lastRunStatus)) systemState.lastRunStatus = "COMPLETED";
                 saveState();
             }
         }
@@ -2184,6 +2407,7 @@ public class AIToolAgent {
             } else {
                 systemState.running = true;
                 systemState.runCount++;
+                systemState.lastRunStatus = "RUNNING";
                 signalsSentThisRun = 0;
                 currentRunNumber = systemState.runCount;
             }
@@ -2192,6 +2416,7 @@ public class AIToolAgent {
             System.out.println("[AIToolAgent] Already running, skipping...");
             return;
         }
+        markRunStarted("RUNNING");
 
         try {
             List<String> allTickers = LongTermCandidateFinder.getAllSectorTickers();
@@ -2225,11 +2450,14 @@ public class AIToolAgent {
             
         } catch (Exception e) {
             System.err.println("[AIToolAgent] Run error: " + e.getMessage());
+            synchronized (LOCK) { systemState.lastRunStatus = "FAILED"; }
             e.printStackTrace();
         } finally {
             synchronized (LOCK) {
                 systemState.running = false;
                 systemState.lastRunTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                systemState.lastHeartbeatTime = systemState.lastRunTime;
+                if (!"FAILED".equals(systemState.lastRunStatus)) systemState.lastRunStatus = "COMPLETED";
                 saveState();
             }
         }
@@ -2238,6 +2466,10 @@ public class AIToolAgent {
     private static void runAllAgentsInternal(List<String> allTickers, List<AgentConfig> agents) {
         int total = allTickers.size();
         int totalSignals = 0;
+        int masterStrategyEvaluations = 0;
+        int technicalPasses = 0;
+        int metaEvaluations = 0;
+        int shadowSignals = 0;
 
         // Comparator: top-performing agents first (expectancy desc, min 3 trades), rest at end
         Comparator<AgentConfig> byExpectancyDesc = (a, b) -> {
@@ -2254,7 +2486,7 @@ public class AIToolAgent {
             .sorted(byExpectancyDesc)
             .collect(Collectors.toList());
         List<AgentConfig> legacyAgents = agents.stream()
-            .filter(a -> !a.masterStrategy)
+            .filter(a -> !a.masterStrategy && !a.disabled)
             .sorted(byExpectancyDesc)
             .collect(Collectors.toList());
         boolean useMasters = !masterStrategies.isEmpty();
@@ -2274,6 +2506,7 @@ public class AIToolAgent {
         final java.util.concurrent.atomic.AtomicInteger fetchedCount = new java.util.concurrent.atomic.AtomicInteger(0);
         ExecutorService fetchPool = Executors.newFixedThreadPool(FETCH_THREADS);
         ConcurrentHashMap<String, String> prefetchedJson = new ConcurrentHashMap<>();
+        ConcurrentHashMap<String, String> freshnessRejections = new ConcurrentHashMap<>();
         long prefetchStart = System.currentTimeMillis();
         writeScanLog("[PRE-FETCH] Starting parallel AV fetch: " + total + " tickers | " + AV_CPM + " calls/min | ETA ~" + (int)Math.ceil(total / (double)AV_CPM) + " min");
         List<CompletableFuture<Void>> fetchFutures = allTickers.stream()
@@ -2287,6 +2520,11 @@ public class AIToolAgent {
                     String data = DataFetcher.fetchStockDataForTicker(t);
                     if (data != null && !data.isBlank()) {
                         prefetchedJson.put(t, data);
+                        String freshnessRejection = DailyBarFreshness.rejectionReason(data, ZonedDateTime.now(NY));
+                        if (freshnessRejection != null) {
+                            freshnessRejections.put(t, freshnessRejection);
+                            writeScanLog("[DATA REJECT] " + t + " | " + freshnessRejection);
+                        }
                         int progress = fetchedCount.incrementAndGet();
                         // Log progress every 10 tickers or at completion
                         if (progress % 10 == 0 || progress == total) {
@@ -2312,6 +2550,7 @@ public class AIToolAgent {
             try {
                 while (!fetchPool.isTerminated()) {
                     Thread.sleep(30000); // Report every 30 seconds
+                    markScanHeartbeat(null, "RUNNING");
                     int current = fetchedCount.get();
                     double elapsedSec = (System.currentTimeMillis() - prefetchStart) / 1000.0;
                     double rate = current / elapsedSec * 60; // calls per minute
@@ -2350,6 +2589,7 @@ public class AIToolAgent {
             String ticker = allTickers.get(i);
             runCurrentTicker = ticker;
             runProgress = i;
+            markScanHeartbeat(ticker, "RUNNING");
 
             try {
                 // Use pre-fetched data from parallel download phase
@@ -2358,6 +2598,7 @@ public class AIToolAgent {
                     writeScanLog("[FETCH FAIL] " + ticker + " — not in pre-fetch cache");
                     continue;
                 }
+                if (freshnessRejections.containsKey(ticker)) continue;
 
                 if (useMasters) {
                     // ── MASTER STRATEGY PATH: score-based with confluence detection ──
@@ -2385,6 +2626,7 @@ public class AIToolAgent {
                         }
                         TradeDecision d = scoreStrategyForTicker(ticker, strategy, data);
                         scoreMap.put(strategy.id, d);
+                        masterStrategyEvaluations++;
                         
                         // Log every stock examined with its final grade/score
                         String examLog = "[🔍 EXAMINED] " + ticker + " | " + strategy.id +
@@ -2416,10 +2658,23 @@ public class AIToolAgent {
 
                         // Institutional Flow Layer: fetch + score (API calls only if technical score >= 7 to save quota)
                         InstitutionalFlowLayer.enrichAndScore(data, d, d.totalScore >= 7);
+                        metaEvaluations++;
 
                         d.shouldTrade = d.totalScore >= SCORE_THRESHOLD && !d.triggerNotMet;
+                        if (d.totalScore >= SCORE_THRESHOLD) technicalPasses++;
 
                         if (d.shouldTrade) {
+                            if (isSignalCoolingDown(ticker, strategy.id, d.entryPrice)) continue;
+                            if (isShadowMode(strategy)) {
+                                shadowSignals++;
+                                writeScanLog(String.format("[SHADOW SIGNAL] %s | %s | entry=$%.2f | score=%d"
+                                    + " | conviction=%.2f | technical=%d momentum=%d fundamental=%d catalyst=%d institutional=%d"
+                                    + " | no order/slot",
+                                    ticker, strategy.id, d.entryPrice, d.totalScore, d.finalConviction,
+                                    d.momentumScore, d.fundamentalScore, d.catalystScore, d.institutionalFlowScore));
+                                recordSignalCooldown(ticker, strategy.id, d.entryPrice);
+                                continue;
+                            }
                             String confluenceTag = confluenceCount >= 2
                                 ? " 🔥CONFLUENCE(+" + CONFLUENCE_BONUS + ")" : "";
                             String iflTag = (d.finalConviction > 0)
@@ -2450,13 +2705,14 @@ public class AIToolAgent {
                                 + "\n📥 **ENTRY ZONE:** $" + String.format("%.2f", d.entryPrice) + " – $" + String.format("%.2f", entryZoneHigh)
                                 + "  |  🛑 **SL:** $" + String.format("%.2f", cappedSLActual) + " *(max $20 risk)*"
                                 + "  |  🎯 **TP:** $" + String.format("%.2f", d.suggestedTakeProfit)
-                                + "\n⏱ **VALID FOR: 10 min**");
+                                + "\n⏱ **VALID FOR: 30 min**");
                             addRecommendation(ticker, strategy.id, d.entryPrice,
                                 d.suggestedStopLoss, d.suggestedTakeProfit, d.totalScore,
                                 d.finalConviction, d.fundamentalScore, d.catalystScore, d.institutionalFlowScore);
                             // If this ticker was previously on the watchlist, promote it
                             confirmPendingSignal(ticker, strategy.id);
                             allSignals.add(new RankedSignal(strategy, ticker, d, confluenceCount >= 2));
+                            recordSignalCooldown(ticker, strategy.id, d.entryPrice);
                             
                             // Execute trade via TradingManager (Alpaca paper trading)
                             if (tradingManagerInitialized && TradingManager.isRealTrading()) {
@@ -2523,6 +2779,14 @@ public class AIToolAgent {
                                 writeExaminationLog(examLog);
                                 
                                 if (decision.shouldTrade) {
+                                    if (isSignalCoolingDown(ticker, agent.id, decision.entryPrice)) continue;
+                                    if (isShadowMode(agent)) {
+                                        writeScanLog(String.format("[SHADOW SIGNAL] %s | %s | entry=$%.2f | score=%d | no order/slot",
+                                            ticker, agent.id, decision.entryPrice, decision.totalScore));
+                                        recordSignalCooldown(ticker, agent.id, decision.entryPrice);
+                                        continue;
+                                    }
+                                    recordSignalCooldown(ticker, agent.id, decision.entryPrice);
                                     // Promote from watchlist if it was waiting
                                     confirmPendingSignal(ticker, agent.id);
                                     writeScanLog("[✅ BUY SIGNAL] " + ticker + " | " + agent.id +
@@ -2625,42 +2889,40 @@ public class AIToolAgent {
             // ── Step 2: Portfolio constraints — sector cap + agent open cap + total open cap ──
             writeScanLog("[PORTFOLIO] ── Step 2: Portfolio filter (Split System) ─────────────");
             
-            // Use system-specific position tracking based on the agent's systemType
-            String systemType = topCandidates.isEmpty() ? "SWING_SYSTEM" : topCandidates.get(0).strategy.systemType;
-            int maxPositions = "SWING_SYSTEM".equals(systemType) ? SWING_MAX_POSITIONS : INTRADAY_MAX_POSITIONS;
-            int maxPerSector = "SWING_SYSTEM".equals(systemType) ? SWING_MAX_PER_SECTOR : INTRADAY_MAX_PER_SECTOR;
-            
-            int currentOpenTotal = countOpenPositionsForSystem(systemType);
-            Map<String, Integer> sectorOpenCount = countOpenPositionsBySectorForSystem(systemType);
-            writeScanLog("[PORTFOLIO] System: " + systemType + " | Current open positions: " + currentOpenTotal + "/" + maxPositions);
-            if (!sectorOpenCount.isEmpty()) {
-                StringBuilder sb2 = new StringBuilder("[PORTFOLIO] Open by sector:");
-                sectorOpenCount.forEach((sec, cnt) -> sb2.append(" ").append(sec).append("=").append(cnt));
-                writeScanLog(sb2.toString());
+            Map<String, Integer> systemOpenCount = new HashMap<>();
+            Map<String, Map<String, Integer>> sectorOpenCountBySystem = new HashMap<>();
+            for (String type : List.of("SWING_SYSTEM", "INTRADAY_SYSTEM")) {
+                systemOpenCount.put(type, countOpenPositionsForSystem(type));
+                sectorOpenCountBySystem.put(type, countOpenPositionsBySectorForSystem(type));
             }
+            int currentOpenTotal = countAllOpenPositions();
+            writeScanLog("[PORTFOLIO] Global slots: " + currentOpenTotal + "/" + MAX_OPEN_POSITIONS_TOTAL
+                + " | Swing: " + systemOpenCount.get("SWING_SYSTEM") + "/" + SWING_MAX_POSITIONS
+                + " | Intraday: " + systemOpenCount.get("INTRADAY_SYSTEM") + "/" + INTRADAY_MAX_POSITIONS);
 
             List<RankedSignal> topSignals = new ArrayList<>();
             for (RankedSignal sig : topCandidates) {
-                // Check: signal cooldown (skip if rejected recently)
-                Long lastRejected = rejectedSignalTimestamps.get(sig.ticker);
-                if (lastRejected != null) {
-                    long hoursSinceRejection = (System.currentTimeMillis() - lastRejected) / (60 * 60 * 1000);
-                    if (hoursSinceRejection < 48) {
-                        writeScanLog("[COOLDOWN] ⏸️ " + sig.ticker + " | Rejected " + hoursSinceRejection + "h ago — skipping (cooldown 48h)");
-                        continue;
-                    } else {
-                        // Cooldown expired, remove from tracking
-                        rejectedSignalTimestamps.remove(sig.ticker);
-                    }
-                }
-                
+                String systemType = "SWING_SYSTEM".equals(sig.strategy.systemType)
+                    ? "SWING_SYSTEM" : "INTRADAY_SYSTEM";
+                int maxPositions = "SWING_SYSTEM".equals(systemType)
+                    ? SWING_MAX_POSITIONS : INTRADAY_MAX_POSITIONS;
+                int maxPerSector = "SWING_SYSTEM".equals(systemType)
+                    ? SWING_MAX_PER_SECTOR : INTRADAY_MAX_PER_SECTOR;
+                Map<String, Integer> sectorOpenCount = sectorOpenCountBySystem.get(systemType);
+                int systemSlotsUsed = systemOpenCount.getOrDefault(systemType, 0);
                 String sector = LongTermCandidateFinder.getSectorForTicker(sig.ticker);
-                // Check: total open cap (system-specific)
-                if (topSignals.size() + currentOpenTotal >= maxPositions) {
-                    writeScanLog("[PORTFOLIO] ❌ " + sig.ticker + " | Portfolio full ("
-                        + (topSignals.size() + currentOpenTotal) + "/" + maxPositions + ") — skipped");
-                    rejectedSignalTimestamps.put(sig.ticker, System.currentTimeMillis()); // Record rejection for cooldown
-                    logRejectedSignal(sig, "Portfolio full (" + (topSignals.size() + currentOpenTotal) + "/" + maxPositions + ")");
+                if (currentOpenTotal + topSignals.size() >= MAX_OPEN_POSITIONS_TOTAL) {
+                    writeScanLog("[PORTFOLIO] ❌ " + sig.ticker + " | Global portfolio full ("
+                        + (currentOpenTotal + topSignals.size()) + "/" + MAX_OPEN_POSITIONS_TOTAL + ") — skipped");
+                    logRejectedSignal(sig, "Global portfolio full ("
+                        + (currentOpenTotal + topSignals.size()) + "/" + MAX_OPEN_POSITIONS_TOTAL + ")");
+                    continue;
+                }
+                if (systemSlotsUsed + (int) topSignals.stream()
+                        .filter(selected -> systemType.equals(selected.strategy.systemType)).count() >= maxPositions) {
+                    writeScanLog("[PORTFOLIO] ❌ " + sig.ticker + " | " + systemType + " full ("
+                        + systemSlotsUsed + "/" + maxPositions + ") — skipped");
+                    logRejectedSignal(sig, systemType + " full (" + systemSlotsUsed + "/" + maxPositions + ")");
                     continue;
                 }
                 // Check: per-agent cap
@@ -2669,24 +2931,24 @@ public class AIToolAgent {
                 if (agentOpen >= agentMax) {
                     writeScanLog("[PORTFOLIO] ❌ " + sig.ticker + " | Agent " + sig.strategy.id
                         + " at max open positions (" + agentOpen + "/" + agentMax + ") — skipped");
-                    rejectedSignalTimestamps.put(sig.ticker, System.currentTimeMillis()); // Record rejection for cooldown
                     logRejectedSignal(sig, "Agent at max open positions (" + agentOpen + "/" + agentMax + ")");
                     continue;
                 }
                 // Check: per-sector cap (system-specific, allow 2 when regime is HEALTHY, otherwise 1)
                 int baseSectorMax = sig.strategy.maxPerSector > 0 ? sig.strategy.maxPerSector : maxPerSector;
-                int sectorMax     = (lastKnownRegime == RegimeLevel.HEALTHY) ? Math.max(2, baseSectorMax) : baseSectorMax;
+                int sectorMax     = (getLastKnownRegime() == RegimeLevel.HEALTHY) ? Math.max(2, baseSectorMax) : baseSectorMax;
                 int sectorCurrent = sectorOpenCount.getOrDefault(sector, 0);
                 if (!"OTHER".equals(sector) && sectorCurrent >= sectorMax) {
                     writeScanLog("[PORTFOLIO] ❌ " + sig.ticker + " | Sector " + sector
                         + " at cap (" + sectorCurrent + "/" + sectorMax + ") — skipped");
-                    rejectedSignalTimestamps.put(sig.ticker, System.currentTimeMillis()); // Record rejection for cooldown
                     logRejectedSignal(sig, "Sector at cap (" + sector + " " + sectorCurrent + "/" + sectorMax + ")");
                     continue;
                 }
                 writeScanLog("[PORTFOLIO] ✅ " + sig.ticker + " | FinalConviction=" + String.format("%.2f", sig.decision.finalConviction)
                     + " | " + sig.strategy.id + " | Sector=" + sector
-                    + " (" + sectorCurrent + "/" + sectorMax + ")");
+                    + " | " + systemType + " slots=" + (systemSlotsUsed + 1) + "/" + maxPositions
+                    + " | global slots=" + (currentOpenTotal + topSignals.size() + 1) + "/" + MAX_OPEN_POSITIONS_TOTAL
+                    + " | sector=" + sector + " (" + sectorCurrent + "/" + sectorMax + ")");
                 topSignals.add(sig);
                 sectorOpenCount.merge(sector, 1, Integer::sum); // reserve slot for this scan
             }
@@ -2698,9 +2960,11 @@ public class AIToolAgent {
                                  : (regime == RegimeLevel.WEAK)    ? 0.5 : 0.0;
             sendRankedScanSummary(topCandidates, topSignals, regime, posMultiplier);
             writeScanLog("[PORTFOLIO] ── Step 3: Execution ──────────────────");
-            if (regime == RegimeLevel.VERY_WEAK) {
+            if (regime == RegimeLevel.VERY_WEAK || regime == RegimeLevel.UNKNOWN) {
                 lastScanSignalCount = topCandidates.size();
-                writeScanLog("[REGIME] ⛔ Trade execution blocked — market in crash mode (" + topCandidates.size() + " signal(s) suppressed)");
+                writeScanLog("[REGIME] ⛔ Trade execution blocked — "
+                    + (regime == RegimeLevel.UNKNOWN ? "market data unknown" : "market in crash mode")
+                    + " (" + topCandidates.size() + " signal(s) suppressed)");
             } else {
                 String regimeNote = (regime == RegimeLevel.WEAK) ? " [WEAK regime — 50% size]" : "";
                 writeScanLog("[EXECUTE] " + topSignals.size() + " signal(s) queued for execution" + regimeNote);
@@ -2737,6 +3001,15 @@ public class AIToolAgent {
                 ", tickers: " + total + ", agents: " + agents.size());
             writeScanLog("[SCAN END] Run #" + systemState.runCount +
                 " | Signals: " + totalSignals + " | Tickers scanned: " + total);
+            writeScanLog("[FUNNEL] universe=" + total
+                + " | fresh-data=" + Math.max(0, prefetchedJson.size() - freshnessRejections.size())
+                + " | master-strategy-evaluations=" + masterStrategyEvaluations
+                + " | technical-passes(>= " + SCORE_THRESHOLD + ")=" + technicalPasses
+                + " | meta-evaluations=" + metaEvaluations
+                + " | shadow-signals=" + shadowSignals
+                + " | ranked-signals=" + allSignals.size()
+                + " | portfolio-approved=" + topSignals.size()
+                + " | orders-opened=" + totalSignals);
             writeScanLog("════════════════════════════════════════");
 
             autoTrackWinners();
@@ -2970,53 +3243,112 @@ public class AIToolAgent {
         CatalystData catalystData;
     }
 
-    /**
-     * Market regime filter: SPY must be above its 20-day SMA and not down more than 2% today.
-     * Fail-open: returns true (allow trading) if SPY data cannot be fetched.
-     */
     private static RegimeLevel checkMarketRegime() {
+        ZonedDateTime checkedAt = ZonedDateTime.now(NY);
+        lastRegimeCheckTime = checkedAt.format(DateTimeFormatter.ofPattern("HH:mm z"));
         try {
             DataFetcher.setTicker("SPY");
-            String json = DataFetcher.fetchStockData();
-            Thread.sleep(API_SLEEP_MS);
-            if (json == null || json.isBlank()) {
-                writeScanLog("[REGIME] SPY data unavailable — proceeding (fail-open)");
-                return RegimeLevel.HEALTHY;
+            String dailyJson = DataFetcher.fetchStockData();
+            if (dailyJson == null || dailyJson.isBlank()) {
+                return setUnknownRegime("SPY daily bars unavailable");
             }
-            IndicatorData spy = computeIndicators("SPY", json);
-            if (!spy.valid) {
-                writeScanLog("[REGIME] SPY indicators invalid — proceeding (fail-open)");
-                return RegimeLevel.HEALTHY;
+
+            String freshnessRejection = DailyBarFreshness.rejectionReason(dailyJson, checkedAt);
+            if (freshnessRejection != null) {
+                return setUnknownRegime("SPY daily data rejected: " + freshnessRejection);
             }
-            double pctBelowSMA20 = (spy.sma20 > 0 && !spy.priceAboveSMA20)
-                ? ((spy.sma20 - spy.currentPrice) / spy.sma20) * 100 : 0;
-            RegimeLevel level;
-            if (spy.priceAboveSMA20 && spy.todayChangePct > -1.0) {
-                level = RegimeLevel.HEALTHY;    // strong: above 20MA and less than -1% today
-            } else if (!spy.priceAboveSMA20 && (spy.todayChangePct <= -2.0 || pctBelowSMA20 >= 2.0)) {
-                level = RegimeLevel.VERY_WEAK;  // crash: below 20MA by 2%+ OR down >2% today
-            } else {
-                level = RegimeLevel.WEAK;       // mixed: reduced size
+            List<Double> closes = PriceJsonParser.extractClosingPrices(dailyJson);
+            if (closes.size() < 20) {
+                return setUnknownRegime("SPY daily history has fewer than 20 closes");
             }
-            String label = level == RegimeLevel.HEALTHY   ? "✅ HEALTHY (full size)"
-                         : level == RegimeLevel.WEAK      ? "⚠️ WEAK (50% size)"
-                                                          : "⛔ VERY WEAK (no trades)";
-            writeScanLog(String.format("[REGIME] SPY $%.2f | SMA20=$%.2f | Change=%.2f%% | BelowSMA20=%.1f%% | Above20=%s → %s",
-                spy.currentPrice, spy.sma20, spy.todayChangePct, pctBelowSMA20,
-                spy.priceAboveSMA20 ? "YES" : "NO", label));
-            // Persist for UI banner
-            lastKnownRegime    = level;
-            lastRegimeDetail   = String.format("SPY $%.2f | SMA20=$%.2f | Change=%.2f%%",
-                spy.currentPrice, spy.sma20, spy.todayChangePct);
-            lastRegimeCheckTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ofPattern("HH:mm z"));
+
+            double sma20 = averageLast(closes, 20);
+            double sma50 = closes.size() >= 50 ? averageLast(closes, 50) : 0;
+            String quoteJson = DataFetcher.fetchGlobalQuote("SPY");
+            if (quoteJson == null || quoteJson.isBlank()) {
+                return setUnknownRegime("SPY GLOBAL_QUOTE unavailable");
+            }
+
+            double livePrice = parseGlobalQuoteField(quoteJson, "05. price");
+            double previousClose = parseGlobalQuoteField(quoteJson, "08. previous close");
+            double changePct = parseGlobalQuoteField(quoteJson, "10. change percent");
+            if (livePrice <= 0 || previousClose <= 0 || !Double.isFinite(livePrice)
+                || !Double.isFinite(previousClose)) {
+                return setUnknownRegime("SPY GLOBAL_QUOTE missing valid price or previous close");
+            }
+            if (changePct == 0) {
+                changePct = ((livePrice - previousClose) / previousClose) * 100.0;
+            }
+            if (!Double.isFinite(changePct)) {
+                return setUnknownRegime("SPY GLOBAL_QUOTE missing valid daily change");
+            }
+
+            double pctFromSma20 = ((livePrice - sma20) / sma20) * 100.0;
+            boolean aboveSma20 = aboveSma20WithHysteresis(livePrice, sma20, lastRegimeAboveSma20);
+            lastRegimeAboveSma20 = aboveSma20;
+            RegimeLevel level = classifyMarketRegime(aboveSma20, pctFromSma20, changePct);
+            String label = level == RegimeLevel.HEALTHY ? "HEALTHY"
+                : level == RegimeLevel.WEAK ? "WEAK"
+                : level == RegimeLevel.VERY_WEAK ? "VERY_WEAK" : "UNKNOWN";
+            List<String> dailyDates = PriceJsonParser.extractDates(dailyJson);
+            if (dailyDates.isEmpty()) return setUnknownRegime("SPY daily bars have no dates");
+            LocalDate barDate = LocalDate.parse(dailyDates.get(dailyDates.size() - 1));
+            lastRegimeDataTimeMs = System.currentTimeMillis();
+            lastKnownRegime = level;
+            lastRegimeDetail = String.format(
+                "SPY $%.2f | SMA20=$%.2f | SMA50=%s | Daily change=%+.2f%% | %s",
+                livePrice, sma20, sma50 > 0 ? String.format("$%.2f", sma50) : "unavailable",
+                changePct, label);
+            writeScanLog(String.format(
+                "[REGIME] checked=%s | quoteSource=Alpha Vantage GLOBAL_QUOTE (15-min delayed) | dailySource=Alpha Vantage TIME_SERIES_DAILY | dailyBar=%s | SPY=$%.2f | SMA20=$%.2f | SMA50=%s | dailyChange=%+.2f%% | distanceFromSMA20=%+.2f%% | VIX=not-used (no spot VIX source) | thresholds=healthy:aboveSMA20 and change>-1%%; veryWeak:change<=-2%% or distance<=-2%%; SMA hysteresis=%.2f%% | decision=%s",
+                checkedAt.format(DateTimeFormatter.ISO_ZONED_DATE_TIME), barDate, livePrice, sma20,
+                sma50 > 0 ? String.format("$%.2f", sma50) : "unavailable", changePct,
+                pctFromSma20, REGIME_SMA_HYSTERESIS_PCT, level));
             return level;
-        } catch (InterruptedException ie) {
-            Thread.currentThread().interrupt();
-            return RegimeLevel.HEALTHY;
         } catch (Exception e) {
-            writeScanLog("[REGIME] SPY check error: " + e.getMessage() + " — proceeding (fail-open)");
-            return RegimeLevel.HEALTHY;
+            return setUnknownRegime("SPY regime check failed: " + e.getMessage());
         }
+    }
+
+    private static RegimeLevel setUnknownRegime(String reason) {
+        lastKnownRegime = RegimeLevel.UNKNOWN;
+        lastRegimeDetail = reason;
+        lastRegimeDataTimeMs = 0;
+        writeScanLog("[REGIME] checked=" + ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME)
+            + " | source=Alpha Vantage GLOBAL_QUOTE + TIME_SERIES_DAILY | VIX=not-used | decision=UNKNOWN | reason=" + reason);
+        return RegimeLevel.UNKNOWN;
+    }
+
+    private static double averageLast(List<Double> values, int count) {
+        return values.subList(values.size() - count, values.size()).stream()
+            .mapToDouble(Double::doubleValue).average().orElse(0);
+    }
+
+    static boolean aboveSma20WithHysteresis(double price, double sma20, Boolean previousState) {
+        if (sma20 <= 0) return false;
+        double distancePct = ((price - sma20) / sma20) * 100.0;
+        if (distancePct > REGIME_SMA_HYSTERESIS_PCT) return true;
+        if (distancePct < -REGIME_SMA_HYSTERESIS_PCT) return false;
+        return previousState != null ? previousState : distancePct >= 0;
+    }
+
+    static RegimeLevel classifyMarketRegime(boolean aboveSma20, double distanceFromSma20Pct, double dailyChangePct) {
+        if (aboveSma20 && dailyChangePct > -1.0) return RegimeLevel.HEALTHY;
+        if (dailyChangePct <= -2.0 || distanceFromSma20Pct <= -2.0) return RegimeLevel.VERY_WEAK;
+        return RegimeLevel.WEAK;
+    }
+
+    private static boolean isRegularMarketHoursNow() {
+        ZonedDateTime now = ZonedDateTime.now(NY);
+        DayOfWeek day = now.getDayOfWeek();
+        LocalTime time = now.toLocalTime();
+        return day != DayOfWeek.SATURDAY && day != DayOfWeek.SUNDAY
+            && !time.isBefore(LocalTime.of(9, 30)) && time.isBefore(LocalTime.of(16, 0));
+    }
+
+    private static long regimeDataAgeMinutes() {
+        if (lastRegimeDataTimeMs <= 0) return -1;
+        return Math.max(0, TimeUnit.MILLISECONDS.toMinutes(System.currentTimeMillis() - lastRegimeDataTimeMs));
     }
 
     private static IndicatorData computeIndicators(String ticker, String json) {
@@ -3231,7 +3563,7 @@ public class AIToolAgent {
         // ── Weak market penalty ────────────────────────────────────────────────────
         // In a WEAK regime (SPY below SMA20), borderline signals score 10→8 (rejected).
         // Strong signals 12→10 still pass. VERY_WEAK is already blocked before execution.
-        if (lastKnownRegime == RegimeLevel.WEAK) {
+        if (getLastKnownRegime() == RegimeLevel.WEAK) {
             int before = dec.totalScore;
             dec.totalScore = Math.max(0, dec.totalScore - 2);
             if (dec.totalScore != before)
@@ -3759,8 +4091,9 @@ public class AIToolAgent {
         }
 
         // Filter 4: Market regime must be NORMAL (HEALTHY)
-        if (lastKnownRegime != RegimeLevel.HEALTHY) {
-            dec.rejectReason = "Market regime filter: not HEALTHY (current=" + lastKnownRegime + ")";
+        RegimeLevel currentRegime = getLastKnownRegime();
+        if (currentRegime != RegimeLevel.HEALTHY) {
+            dec.rejectReason = "Market regime filter: not HEALTHY (current=" + currentRegime + ")";
             writeScanLog("[INST-SWING|REJECT] " + ticker + " | " + strategy.id + " | " + dec.rejectReason);
             return dec;
         }
@@ -4083,6 +4416,7 @@ public class AIToolAgent {
             agent.lastModified = root.path("lastModified").asText(null);
             agent.locked       = root.path("locked").asBoolean(false);
             agent.disabled     = root.path("disabled").asBoolean(false);
+            agent.shadowMode   = root.path("shadowMode").asBoolean(false);
             agent.masterStrategy = root.path("masterStrategy").asBoolean(false);
             agent.strategyType   = root.path("strategyType").asText(null);
             JsonNode rm = root.get("riskManagement");
@@ -4448,6 +4782,11 @@ public class AIToolAgent {
             DataFetcher.setTicker(ticker);
             String json = DataFetcher.fetchStockData();
             if (json == null || json.isBlank()) return null;
+            String freshnessRejection = DailyBarFreshness.rejectionReason(json, ZonedDateTime.now(NY));
+            if (freshnessRejection != null) {
+                writeScanLog("[DATA REJECT] " + ticker + " | " + freshnessRejection);
+                return null;
+            }
             return analyzeStock(ticker, agent, json);
         } catch (Exception e) {
             return null;
@@ -5056,6 +5395,27 @@ public class AIToolAgent {
     private static final Object TRADE_EXECUTION_LOCK = new Object();
 
     private static Trade executeTradeLocked(AgentConfig agent, String ticker, TradeDecision decision) {
+        if (agent == null || agent.disabled || isShadowMode(agent)) {
+            writeScanLog("[ENTRY BLOCKED] " + ticker + " | "
+                + (agent == null ? "unknown agent" : agent.id)
+                + (agent != null && agent.disabled ? " | disabled" : " | shadow/frozen tier"));
+            return null;
+        }
+        int globalOpenCount = countAllOpenPositions();
+        if (globalOpenCount >= MAX_OPEN_POSITIONS_TOTAL) {
+            writeScanLog("[ENTRY BLOCKED] " + ticker + " | global slots full ("
+                + globalOpenCount + "/" + MAX_OPEN_POSITIONS_TOTAL + ")");
+            return null;
+        }
+        boolean swingSystem = "SWING_SYSTEM".equals(agent.systemType);
+        int systemMaxPositions = swingSystem ? SWING_MAX_POSITIONS : INTRADAY_MAX_POSITIONS;
+        int systemOpenCount = countOpenPositionsForSystem(
+            swingSystem ? "SWING_SYSTEM" : "INTRADAY_SYSTEM");
+        if (systemOpenCount >= systemMaxPositions) {
+            writeScanLog("[ENTRY BLOCKED] " + ticker + " | " + agent.systemType + " slots full ("
+                + systemOpenCount + "/" + systemMaxPositions + ")");
+            return null;
+        }
         System.out.println("[AIToolAgent] executeTrade called for " + ticker + " | Agent: " + agent.id + 
             " | tradingManagerInitialized: " + tradingManagerInitialized +
             " | isRealTrading: " + (tradingManagerInitialized ? TradingManager.isRealTrading() : "N/A"));
@@ -5699,6 +6059,8 @@ public class AIToolAgent {
                 root.put("lockedByUser", agent.lockedByUser);
             }
             root.put("masterStrategy", agent.masterStrategy);
+            root.put("disabled", agent.disabled);
+            root.put("shadowMode", agent.shadowMode);
             if (agent.strategyType != null) {
                 root.put("strategyType", agent.strategyType);
             }
@@ -5868,6 +6230,66 @@ public class AIToolAgent {
             .collect(Collectors.toList());
     }
 
+    private static boolean isSignalCoolingDown(String ticker, String agentId, double entryPrice) {
+        if (systemState == null || systemState.signalCooldowns == null || entryPrice <= 0) return false;
+        long now = System.currentTimeMillis();
+        double tolerance = Math.max(0.01, Math.abs(entryPrice) * 0.01);
+        synchronized (LOCK) {
+            systemState.signalCooldowns.removeIf(cooldown ->
+                cooldown.createdAtEpochMs <= 0 || now - cooldown.createdAtEpochMs >= SIGNAL_COOLDOWN_MS);
+            for (SignalCooldown cooldown : systemState.signalCooldowns) {
+                if (ticker.equalsIgnoreCase(cooldown.ticker)
+                        && agentId.equals(cooldown.agentId)
+                        && Math.abs(entryPrice - cooldown.entryPrice) <= tolerance) {
+                    long hoursRemaining = Math.max(1,
+                        TimeUnit.MILLISECONDS.toHours(SIGNAL_COOLDOWN_MS - (now - cooldown.createdAtEpochMs)));
+                    writeScanLog("[SIGNAL DEDUP] " + ticker + " | " + agentId + " | entry=$"
+                        + String.format("%.2f", entryPrice) + " within 1% of recent signal; cooldown "
+                        + hoursRemaining + "h remains");
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    private static void recordSignalCooldown(String ticker, String agentId, double entryPrice) {
+        if (systemState == null || entryPrice <= 0) return;
+        synchronized (LOCK) {
+            if (systemState.signalCooldowns == null) {
+                systemState.signalCooldowns = new CopyOnWriteArrayList<>();
+            }
+            SignalCooldown cooldown = new SignalCooldown();
+            cooldown.ticker = ticker.toUpperCase(Locale.ROOT);
+            cooldown.agentId = agentId;
+            cooldown.entryPrice = entryPrice;
+            cooldown.createdAtEpochMs = System.currentTimeMillis();
+            systemState.signalCooldowns.add(cooldown);
+        }
+    }
+
+    private static boolean isShadowMode(AgentConfig agent) {
+        if (agent == null) return true;
+        if (agent.shadowMode) return true;
+        if ("INTRADAY_SYSTEM".equals(agent.systemType) && !INTRADAY_ENTRIES_ENABLED) return true;
+        if (agent.id != null && (agent.id.matches("M[1-5]_.+")
+                || "MASTER_5_PULLBACK_MA20".equals(agent.id)
+                || "MASTER_8_STRONG_TREND".equals(agent.id))) {
+            return true;
+        }
+        if (agent.id != null && ("MASTER_6_VOLUME_BREAKOUT".equals(agent.id)
+                || "S3_SWING_TREND_FOLLOW".equals(agent.id)
+                || "QUALITY_GROWTH_V1".equals(agent.id)
+                || "MASTER_7_VIX_MARKET_FILTER".equals(agent.id))) {
+            return false;
+        }
+        synchronized (LOCK) {
+            AgentPerformance performance = systemState == null || systemState.performance == null
+                ? null : systemState.performance.get(agent.id);
+            return performance == null || performance.totalTrades == 0;
+        }
+    }
+
     /** Save or refresh a trigger-not-met signal. Ticker+strategyId is the natural key. */
     private static void upsertPendingSignal(String ticker, AgentConfig strategy, TradeDecision d) {
         if (systemState == null) return;
@@ -6007,27 +6429,9 @@ public class AIToolAgent {
      */
     public static List<AgentPerformance> getTopPerformingAgents(int minTrades, int maxResults) {
         List<AgentPerformance> all = getAllPerformances();
-        Map<String, ScoringConfig.SavedAgentTracker> trackers = ScoringConfig.getSavedAgentTrackers();
         List<AgentPerformance> result = new ArrayList<>();
         for (AgentPerformance perf : all) {
-            AgentPerformance copy = new AgentPerformance();
-            copy.agentId = perf.agentId;
-            copy.agentName = perf.agentName;
-            copy.type = perf.type;
-            copy.totalTrades = perf.totalTrades;
-            copy.wins = perf.wins;
-            copy.losses = perf.losses;
-            copy.winRate = perf.winRate;
-            copy.totalProfitLoss = perf.totalProfitLoss;
-            copy.recentTrades = perf.recentTrades;
-            ScoringConfig.SavedAgentTracker tracker = trackers.get(perf.agentId);
-            if (tracker != null && tracker.cumulativeTrades > copy.totalTrades) {
-                copy.totalTrades = tracker.cumulativeTrades;
-                copy.wins = tracker.cumulativeWins;
-                copy.losses = tracker.cumulativeTrades - tracker.cumulativeWins;
-                copy.winRate = tracker.cumulativeTrades > 0 ? (tracker.cumulativeWins * 100.0 / tracker.cumulativeTrades) : 0;
-                copy.totalProfitLoss = tracker.cumulativeProfitLoss;
-            }
+            AgentPerformance copy = copyPerformance(perf);
             if (copy.totalTrades >= minTrades && copy.winRate >= 70.0) {
                 result.add(copy);
             }
@@ -6044,6 +6448,41 @@ public class AIToolAgent {
             return Double.compare(b.sharpeRatio, a.sharpeRatio);
         });
         return result.subList(0, Math.min(maxResults, result.size()));
+    }
+
+    private static AgentPerformance copyPerformance(AgentPerformance source) {
+        AgentPerformance copy = new AgentPerformance();
+        copy.agentId = source.agentId;
+        copy.agentName = source.agentName;
+        copy.type = source.type;
+        copy.totalTrades = source.totalTrades;
+        copy.wins = source.wins;
+        copy.losses = source.losses;
+        copy.totalProfitLoss = source.totalProfitLoss;
+        copy.winRate = source.winRate;
+        copy.avgWin = source.avgWin;
+        copy.avgLoss = source.avgLoss;
+        copy.expectancy = source.expectancy;
+        copy.avgDailyReturn = source.avgDailyReturn;
+        copy.avgWeeklyReturn = source.avgWeeklyReturn;
+        copy.avgMonthlyReturn = source.avgMonthlyReturn;
+        copy.recentTrades = source.recentTrades == null
+            ? new ArrayList<>() : new ArrayList<>(source.recentTrades);
+        copy.isWinning = source.isWinning;
+        copy.configChanged = source.configChanged;
+        copy.newConfigName = source.newConfigName;
+        copy.generation = source.generation;
+        copy.evolutionReason = source.evolutionReason;
+        copy.dailyHistory = source.dailyHistory == null
+            ? new LinkedHashMap<>() : new LinkedHashMap<>(source.dailyHistory);
+        copy.maxDrawdown = source.maxDrawdown;
+        copy.sharpeRatio = source.sharpeRatio;
+        copy.profitFactor = source.profitFactor;
+        copy.startingCapital = source.startingCapital;
+        copy.currentCapital = source.currentCapital;
+        copy.peakCapital = source.peakCapital;
+        copy.positionSize = source.positionSize;
+        return copy;
     }
 
     /** Returns true if an agent qualifies as a "top agent" (>=70% win rate, >=3 trades). */
@@ -6124,16 +6563,25 @@ public class AIToolAgent {
     private static volatile int runTotal = 0;       // total agents in run
     private static volatile int runStockProgress = 0; // stocks analyzed this agent
     private static volatile String runCurrentTicker = null;
+    private static volatile long lastHeartbeatPersistEpochMs;
 
     public static int getRunProgress() { return runProgress; }
     public static int getRunTotal() { return runTotal; }
     public static int getRunStockProgress() { return runStockProgress; }
     public static String getRunCurrentTicker() { return runCurrentTicker; }
 
-    public static RegimeLevel getLastKnownRegime()    { return lastKnownRegime; }
+    public static RegimeLevel getLastKnownRegime() {
+        long ageMinutes = regimeDataAgeMinutes();
+        if (isRegularMarketHoursNow()
+            && (ageMinutes < 0 || ageMinutes > TimeUnit.MILLISECONDS.toMinutes(REGIME_MAX_AGE_MS))) {
+            return RegimeLevel.UNKNOWN;
+        }
+        return lastKnownRegime;
+    }
     public static String      getLastRegimeDetail()   { return lastRegimeDetail; }
     public static int         getLastScanSignalCount(){ return lastScanSignalCount; }
     public static String      getLastRegimeCheckTime(){ return lastRegimeCheckTime; }
+    public static long        getLastRegimeDataAgeMinutes() { return regimeDataAgeMinutes(); }
 
     // Status tracking for top agents full scan
     private static volatile boolean topAgentsFullScanRunning = false;
@@ -6170,45 +6618,12 @@ public class AIToolAgent {
         }
     }
 
-    /**
-     * Get top 5 agents sorted by win rate and number of trades (combined score)
-     * Uses tracked agents cumulative stats when available (more accurate than agent-state.json)
-     * NOTE: Creates copies of performance objects to avoid mutating the original systemState.performance
-     */
+    /** Get top 5 agents from canonical performance records. */
     public static List<AgentPerformance> getTop5Agents() {
         List<AgentPerformance> allPerfs = getAllPerformances();
-        
-        // Get tracked agents for cumulative stats (more accurate)
-        Map<String, ScoringConfig.SavedAgentTracker> trackers = ScoringConfig.getSavedAgentTrackers();
-        
-        // Create copies with tracker stats to avoid mutating original performance objects
-        // This prevents feedback loops where inflated stats get written back to trackers
         List<AgentPerformance> perfCopies = new ArrayList<>();
         for (AgentPerformance perf : allPerfs) {
-            AgentPerformance copy = new AgentPerformance();
-            copy.agentId = perf.agentId;
-            copy.agentName = perf.agentName;
-            copy.type = perf.type;
-            copy.totalTrades = perf.totalTrades;
-            copy.wins = perf.wins;
-            copy.losses = perf.losses;
-            copy.winRate = perf.winRate;
-            copy.totalProfitLoss = perf.totalProfitLoss;
-            copy.avgDailyReturn = perf.avgDailyReturn;
-            copy.avgWeeklyReturn = perf.avgWeeklyReturn;
-            copy.avgMonthlyReturn = perf.avgMonthlyReturn;
-            copy.recentTrades = perf.recentTrades;
-            
-            // Use cumulative stats from tracker if available (more complete data)
-            ScoringConfig.SavedAgentTracker tracker = trackers.get(perf.agentId);
-            if (tracker != null && tracker.cumulativeTrades > copy.totalTrades) {
-                copy.totalTrades = tracker.cumulativeTrades;
-                copy.wins = tracker.cumulativeWins;
-                copy.losses = tracker.cumulativeTrades - tracker.cumulativeWins;
-                copy.winRate = tracker.cumulativeTrades > 0 ? (tracker.cumulativeWins * 100.0 / tracker.cumulativeTrades) : 0;
-                copy.totalProfitLoss = tracker.cumulativeProfitLoss;
-            }
-            perfCopies.add(copy);
+            perfCopies.add(copyPerformance(perf));
         }
         
         // Filter agents with at least 3 trades
@@ -6272,6 +6687,17 @@ public class AIToolAgent {
     private static void runTop5AgentsFullScan() {
         topAgentsFullScanRunning = true;
         topAgentsFullScanProgress = 0;
+        synchronized (LOCK) {
+            if (systemState == null) systemState = new AgentSystemState();
+            if (systemState.running) {
+                topAgentsFullScanStatus = "Skipped: another scan is running";
+                topAgentsFullScanRunning = false;
+                return;
+            }
+            systemState.running = true;
+            systemState.runCount++;
+        }
+        markRunStarted("TOP_AGENTS_FULL_SCAN");
         
         // Clear recent trades from previous scan
         synchronized (recentFullScanTrades) {
@@ -6356,30 +6782,41 @@ public class AIToolAgent {
 
                 for (String ticker : allTickers) {
                     try {
-                        topAgentsFullScanStatus = "Analyzing " + ticker + " with " + agent.id + " (" + totalAnalyzed + "/" + topAgentsFullScanTotal + ")";
+                    markScanHeartbeat(ticker, "TOP_AGENTS_FULL_SCAN");
+                    topAgentsFullScanStatus = "Analyzing " + ticker + " with " + agent.id + " (" + totalAnalyzed + "/" + topAgentsFullScanTotal + ")";
 
                         // Analyze stock
                         TradeDecision decision = analyzeStock(ticker, agent);
 
                         if (decision != null && decision.shouldTrade) {
-                            // Collect signal for later sorting
-                            AgentSignal signal = new AgentSignal();
-                            signal.ticker = ticker;
-                            signal.agent = agent;
-                            signal.decision = decision;
-                            signal.score = decision.totalScore;
-                            signal.finalConviction = decision.finalConviction;
-                            agentSignals.add(signal);
+                            double entryPrice = decision.entryPrice > 0 ? decision.entryPrice
+                                : decision.suggestedStopLoss / (1 - 0.03);
+                            if (isSignalCoolingDown(ticker, agent.id, entryPrice)) {
+                                // The cooldown helper writes the dedup reason to the scan log.
+                            } else if (isShadowMode(agent)) {
+                                writeScanLog(String.format("[SHADOW SIGNAL] %s | %s | entry=$%.2f | score=%d | no order/slot",
+                                    ticker, agent.id, entryPrice, decision.totalScore));
+                                recordSignalCooldown(ticker, agent.id, entryPrice);
+                            } else {
+                                recordSignalCooldown(ticker, agent.id, entryPrice);
+                                // Collect signal for later sorting
+                                AgentSignal signal = new AgentSignal();
+                                signal.ticker = ticker;
+                                signal.agent = agent;
+                                signal.decision = decision;
+                                signal.score = decision.totalScore;
+                                signal.finalConviction = decision.finalConviction;
+                                agentSignals.add(signal);
 
-                            // Log BUY signal detected
-                            logBuySignal(agent.id, ticker, decision.suggestedStopLoss / (1 - 0.03),
-                                decision.suggestedStopLoss, decision.suggestedTakeProfit);
-                            
-                            // Add to UI recommendations
-                            double entryPrice = decision.suggestedStopLoss / (1 - 0.03);
-                            addRecommendation(ticker, agent.id, entryPrice, decision.suggestedStopLoss, 
-                                decision.suggestedTakeProfit, decision.totalScore, decision.finalConviction,
-                                decision.fundamentalScore, decision.catalystScore, decision.institutionalFlowScore);
+                                // Log BUY signal detected
+                                logBuySignal(agent.id, ticker, entryPrice,
+                                    decision.suggestedStopLoss, decision.suggestedTakeProfit);
+
+                                // Add to UI recommendations
+                                addRecommendation(ticker, agent.id, entryPrice, decision.suggestedStopLoss,
+                                    decision.suggestedTakeProfit, decision.totalScore, decision.finalConviction,
+                                    decision.fundamentalScore, decision.catalystScore, decision.institutionalFlowScore);
+                            }
                         }
 
                         totalAnalyzed++;
@@ -6431,14 +6868,18 @@ public class AIToolAgent {
                         + "\n📥 **ENTRY ZONE:** $" + String.format("%.2f", signalEntry) + " – $" + String.format("%.2f", entryZoneHigh)
                         + "  |  🛑 **SL:** $" + String.format("%.2f", cappedSLActual) + " *(max $20 risk)*"
                         + "  |  🎯 **TP:** $" + String.format("%.2f", signal.decision.suggestedTakeProfit)
-                        + "\n⏱ **VALID FOR: 10 min**"
+                        + "\n⏱ **VALID FOR: 30 min**"
                         + "\n\n💡 **WAIT FOR CONFIRMATION:** " + confirmationAdvice
                         + signalCountInfo);
 
                     signalsSentThisRun++;
                     
+                    if (isShadowMode(agent)) {
+                        writeScanLog(String.format("[SHADOW SIGNAL] %s | %s | entry=$%.2f | no order/slot",
+                            signal.ticker, agent.id, signalEntry));
+                        recordSignalCooldown(signal.ticker, agent.id, signalEntry);
                     // Execute trade via TradingManager (Alpaca paper trading)
-                    if (tradingManagerInitialized && TradingManager.isRealTrading()) {
+                    } else if (tradingManagerInitialized && TradingManager.isRealTrading()) {
                         try {
                             Trade trade = executeTrade(agent, signal.ticker, signal.decision);
                             if (trade != null) {
@@ -6464,7 +6905,14 @@ public class AIToolAgent {
             System.out.println("[AIToolAgent] Top agents full scan complete: " + totalAnalyzed + " analyzed, " + totalTrades + " trades");
 
         } finally {
-            topAgentsFullScanRunning = false;
+            synchronized (LOCK) {
+                systemState.running = false;
+                systemState.lastRunTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_OFFSET_DATE_TIME);
+                systemState.lastHeartbeatTime = systemState.lastRunTime;
+                if (!"FAILED".equals(systemState.lastRunStatus)) systemState.lastRunStatus = "COMPLETED";
+                saveState();
+                topAgentsFullScanRunning = false;
+            }
         }
     }
 
@@ -6480,7 +6928,7 @@ public class AIToolAgent {
 
     public static boolean isRunning() {
         synchronized (LOCK) {
-            return systemState != null && systemState.running;
+            return (systemState != null && systemState.running) || topAgentsFullScanRunning;
         }
     }
 

@@ -8191,8 +8191,18 @@ public class WebServer {
                 sb.append("<div style='display:flex;gap:20px;flex-wrap:wrap;align-items:center;'>");
                 sb.append("<div><span style='color:#9ca3af;'>Status:</span> <span id='runStatusLabel' style='font-weight:700;color:").append(isRunningNow ? "#22c55e" : "#93c5fd").append(";'>").append(isRunningNow ? "RUNNING" : "IDLE").append("</span></div>");
                 sb.append("<div><span style='color:#9ca3af;'>Agents:</span> <b>").append(AIToolAgent.getAgentCount()).append("</b></div>");
-                if (state != null && state.lastRunTime != null) {
-                    sb.append("<div><span style='color:#9ca3af;'>Last Run:</span> ").append(escapeHtml(state.lastRunTime.substring(0, Math.min(19, state.lastRunTime.length())))).append("</div>");
+                String lastActivity = state == null ? null
+                    : isRunningNow && state.lastHeartbeatTime != null ? state.lastHeartbeatTime : state.lastRunTime;
+                if (lastActivity != null) {
+                    sb.append("<div><span style='color:#9ca3af;'>")
+                        .append(isRunningNow ? "Last Heartbeat:" : "Last Run:")
+                        .append("</span> ")
+                        .append(escapeHtml(lastActivity.substring(0, Math.min(19, lastActivity.length()))))
+                        .append("</div>");
+                }
+                if (state != null && state.lastRunStatus != null) {
+                    sb.append("<div><span style='color:#9ca3af;'>Run detail:</span> ")
+                        .append(escapeHtml(state.lastRunStatus)).append("</div>");
                 }
                 sb.append("<div><span style='color:#9ca3af;'>Run Count:</span> ").append(state != null ? state.runCount : 0).append("</div>");
                 sb.append("</div>");
@@ -8244,9 +8254,13 @@ public class WebServer {
                 String regimeDetail               = AIToolAgent.getLastRegimeDetail();
                 String regimeCheckTime            = AIToolAgent.getLastRegimeCheckTime();
                 int    signalCount                = AIToolAgent.getLastScanSignalCount();
+                long   regimeDataAge              = AIToolAgent.getLastRegimeDataAgeMinutes();
                 String checkedStr = (regimeCheckTime != null)
                     ? " &nbsp;·&nbsp; checked " + escapeHtml(regimeCheckTime)
                     : " &nbsp;·&nbsp; <i>pending first check (runs at next scan or in ≤30 min)</i>";
+                checkedStr += regimeDataAge >= 0
+                    ? " &nbsp;·&nbsp; data age " + regimeDataAge + " min"
+                    : " &nbsp;·&nbsp; no valid regime data";
                 if (regime == AIToolAgent.RegimeLevel.VERY_WEAK) {
                     sb.append("<div style='margin-top:14px;background:#1a0a0a;border:2px solid #ef4444;border-radius:10px;padding:14px 16px;'>");
                     sb.append("<div style='font-size:15px;font-weight:700;color:#ef4444;margin-bottom:6px;'>⛔ Market Regime Filter Active — Capital Protection Mode</div>");
@@ -8261,6 +8275,12 @@ public class WebServer {
                     sb.append("<div style='margin-top:14px;background:#1a1200;border:2px solid #f59e0b;border-radius:10px;padding:14px 16px;'>");
                     sb.append("<div style='font-size:15px;font-weight:700;color:#f59e0b;margin-bottom:6px;'>⚠️ Market Regime: Weak — Reduced Position Size (50%)</div>");
                     sb.append("<div style='color:#fde68a;font-size:13px;'>SPY shows mixed signals. Trades are executing at half size.</div>");
+                    sb.append("<div style='color:#9ca3af;font-size:12px;margin-top:6px;'>").append(escapeHtml(regimeDetail)).append(checkedStr).append("</div>");
+                    sb.append("</div>");
+                } else if (regime == AIToolAgent.RegimeLevel.UNKNOWN) {
+                    sb.append("<div style='margin-top:14px;background:#1a1200;border:2px solid #f59e0b;border-radius:10px;padding:14px 16px;'>");
+                    sb.append("<div style='font-size:15px;font-weight:700;color:#f59e0b;margin-bottom:6px;'>⚠️ Market Regime: Unknown — New Trades Blocked</div>");
+                    sb.append("<div style='color:#fde68a;font-size:13px;'>SPY data is unavailable or stale. No new positions will be opened until a fresh regime check succeeds.</div>");
                     sb.append("<div style='color:#9ca3af;font-size:12px;margin-top:6px;'>").append(escapeHtml(regimeDetail)).append(checkedStr).append("</div>");
                     sb.append("</div>");
                 } else {
@@ -9042,6 +9062,7 @@ public class WebServer {
                 // Open Positions Section — top 20, deduplicated by ticker
                 List<AIToolAgent.OpenPositionSummary> openPosSummaries = AIToolAgent.getTop20OpenPositionsDeduped();
                 int totalOpenRaw = AIToolAgent.getOpenPositionsCount();
+                Map<String, Integer> slotUsage = AIToolAgent.getPositionSlotUsage();
                 String todayEtStr = LocalDate.now(ZoneId.of("America/New_York")).toString(); // YYYY-MM-DD
                 long todayCount = openPosSummaries.stream()
                     .filter(p -> p.entryTime != null && p.entryTime.startsWith(todayEtStr))
@@ -9053,6 +9074,13 @@ public class WebServer {
                     sb.append(" <span style='color:#6b7280;font-size:12px;font-weight:400;'>(").append(totalOpenRaw).append(" total across all agents)</span>");
                 }
                 sb.append("</div></div>");
+                sb.append("<div style='color:#c4b5fd;font-size:12px;margin-bottom:8px;'>")
+                    .append("Slot occupancy — Swing ")
+                    .append(slotUsage.get("swingOpen")).append("/").append(slotUsage.get("swingLimit"))
+                    .append(" · Intraday ").append(slotUsage.get("intradayOpen")).append("/")
+                    .append(slotUsage.get("intradayLimit"))
+                    .append(" · Global ").append(totalOpenRaw).append("/")
+                    .append(slotUsage.get("globalLimit")).append("</div>");
                 sb.append("<div style='color:#9ca3af;font-size:11px;margin-bottom:10px;'>")
                   .append("Use the values below to place <b>BUY LIMIT</b> orders in Interactive Brokers. ")
                   .append("Set a <b style='color:#ef4444;'>Stop Loss</b> bracket order and a <b style='color:#22c55e;'>Take Profit</b> limit. ")
@@ -10890,9 +10918,25 @@ public class WebServer {
                 // Current regime status badge
                 String curRegime = dtsStore.dailyRegime != null ? dtsStore.dailyRegime : "UNKNOWN";
                 String regimeColor = "TRENDING".equals(curRegime) ? "#22c55e" : ("CHOPPY".equals(curRegime) ? "#ef4444" : "#9ca3af");
+                long marketDataAgeMinutes = dtsStore.marketDataCheckedAtEpochMs > 0
+                    ? java.util.concurrent.TimeUnit.MILLISECONDS.toMinutes(Math.max(0,
+                        System.currentTimeMillis() - dtsStore.marketDataCheckedAtEpochMs)) : -1;
+                java.time.ZonedDateTime regimeNow = java.time.ZonedDateTime.now(java.time.ZoneId.of("America/New_York"));
+                boolean regimeMarketHours = regimeNow.getDayOfWeek().getValue() <= 5
+                    && !regimeNow.toLocalTime().isBefore(java.time.LocalTime.of(9, 30))
+                    && regimeNow.toLocalTime().isBefore(java.time.LocalTime.of(16, 0));
+                String marketDataStatus = dtsStore.marketDataStatus != null ? dtsStore.marketDataStatus : "UNKNOWN";
+                if (regimeMarketHours && (marketDataAgeMinutes < 0 || marketDataAgeMinutes > 30)) {
+                    marketDataStatus = "UNKNOWN";
+                }
                 sb.append("<div style='margin-top:12px;padding:10px 14px;background:#1f2a44;border-radius:8px;display:flex;align-items:center;gap:10px;font-size:12px;'>");
                 sb.append("<span style='color:#9ca3af;'>Current regime:</span>");
                 sb.append("<span style='font-weight:700;color:").append(regimeColor).append(";'>").append(escapeHtml(curRegime)).append("</span>");
+                sb.append("<span style='color:#6b7280;'>|</span><span style='color:")
+                    .append("UNKNOWN".equals(marketDataStatus) ? "#f87171" : "#9ca3af")
+                    .append(";'>SPY data ").append(escapeHtml(marketDataStatus))
+                    .append(" (age ").append(marketDataAgeMinutes < 0 ? "unknown" : marketDataAgeMinutes + "m")
+                    .append(")</span>");
                 if (dtsStore.regimeExplanation != null) {
                     sb.append("<span style='color:#6b7280;'>|</span><span style='color:#9ca3af;'>").append(escapeHtml(dtsStore.regimeExplanation)).append("</span>");
                 }

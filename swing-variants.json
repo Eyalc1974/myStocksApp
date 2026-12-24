@@ -64,6 +64,7 @@
       "id": "S7_SWING_CONSERVATIVE",
       "name": "Conservative Swing",
       "nameHe": "סווינג שמרני",
+      "disabled": true,
       "description": "Very strict filters, only the highest quality setups.",
       "stocksPerVariant": 2,
       "entryFilters": {
@@ -267,6 +268,7 @@
       "id": "S5_SWING_AGGRESSIVE",
       "name": "Aggressive Swing (15min Safe)",
       "nameHe": "סווינג אגרסיבי (בטוח ל-15 דקות)",
+      "disabled": true,
       "description": "Delay-aware swing trades - filters fragile moves, catches durable trend legs.",
       "stocksPerVariant": 2,
       "entryFilters": {

@@ -5,6 +5,7 @@ import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
+import java.nio.file.Paths;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -23,6 +24,9 @@ public class DataFetcher {
     private static final HttpClient CLIENT = HttpClient.newBuilder()
             .connectTimeout(CONNECT_TIMEOUT)
             .build();
+    private static final DailyBarsCache DAILY_BARS_CACHE = new DailyBarsCache(
+            Paths.get(System.getenv().getOrDefault("DATA_DIR", "newStrategies"), "daily-bars-cache"),
+            ZoneId.of("America/New_York"), java.time.Clock.systemUTC());
 
     // משתנים סטטיים חדשים
     private static final String NEWS_API_KEY = readAlphaVantageApiKeyFromEnv();
@@ -240,6 +244,10 @@ public class DataFetcher {
     // Thread-safe version of fetchStockData() — takes ticker as a parameter
     // so multiple threads can call it concurrently without touching the global TICKER field.
     public static String fetchStockDataForTicker(String ticker) {
+        return DAILY_BARS_CACHE.get(ticker, () -> fetchDailyBarsFromAlphaVantage(ticker));
+    }
+
+    private static String fetchDailyBarsFromAlphaVantage(String ticker) {
         String url = String.format(
                 "https://www.alphavantage.co/query?function=TIME_SERIES_DAILY_ADJUSTED&symbol=%s%s&outputsize=full&apikey=%s",
                 ticker, entitlementQueryParam(), API_KEY
@@ -280,33 +288,8 @@ public class DataFetcher {
     }
 
     public static String fetchStockData() {
-        // בניית כתובת ה-URL לבקשה (למשל, מחירי סגירה יומיים)
-        String url = String.format(
-                "https://www.alphavantage.co/query?function=TIME_SERIES_DAILY_ADJUSTED&symbol=%s%s&outputsize=full&apikey=%s",
-                TICKER, entitlementQueryParam(), API_KEY
-        );
-
-        // יצירת בקשת HTTP
-        HttpRequest request = HttpRequest.newBuilder()
-                .uri(URI.create(url))
-                .timeout(REQUEST_TIMEOUT)
-                .build();
-
-        try {
-            ApiUsageTracker.track("TIME_SERIES_DAILY");
-            // שליחת הבקשה וקבלת התגובה (Response)
-            HttpResponse<String> response = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
-
-            // בדיקה שסטטוס הקוד תקין (200)
-            if (response.statusCode() == 200) {
-                // התגובה היא מחרוזת JSON שצריך לנתח
-                return response.body();
-            } else {
-                return null;
-            }
-        } catch (Exception e) {
-            return null;
-        }
+        String ticker = TICKER;
+        return DAILY_BARS_CACHE.get(ticker, () -> fetchDailyBarsFromAlphaVantage(ticker));
     }
 
     // Fetch earnings history (quarterly/annual EPS etc.) from Alpha Vantage

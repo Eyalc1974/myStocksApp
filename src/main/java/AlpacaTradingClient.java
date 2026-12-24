@@ -666,6 +666,31 @@ public class AlpacaTradingClient {
             return false;
         }
     }
+
+    public java.util.Set<String> getActiveTradableSymbols() throws Exception {
+        if (!initialized) {
+            throw new IllegalStateException("Alpaca client not initialized");
+        }
+        JsonNode assets = get("/v2/assets?status=active&tradable=true");
+        if (assets == null || !assets.isArray()) {
+            throw new IllegalStateException("Alpaca active-assets response is not an array");
+        }
+        java.util.Set<String> symbols = new java.util.HashSet<>();
+        for (JsonNode asset : assets) {
+            String symbol = asset.path("symbol").asText("").trim().toUpperCase();
+            String status = asset.path("status").asText("");
+            boolean tradable = asset.path("tradable").asBoolean(false);
+            String assetClass = asset.path("class").asText("us_equity");
+            if (!symbol.isEmpty() && "active".equalsIgnoreCase(status) && tradable
+                && "us_equity".equalsIgnoreCase(assetClass)) {
+                symbols.add(symbol);
+            }
+        }
+        if (symbols.isEmpty()) {
+            throw new IllegalStateException("Alpaca active-assets response contained no tradable US equities");
+        }
+        return symbols;
+    }
     
     /**
      * Shutdown the client

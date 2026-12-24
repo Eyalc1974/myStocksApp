@@ -45,7 +45,7 @@ public class DailyTradingSimulator {
     // Market regime gate (SPY)
     private static final double MARKET_WAIT_SPY_DROP_PCT = -0.5; // If SPY is down more than -0.5%, do not open new positions
     private static final int SPY_SMA_PERIOD = 20;
-    private static final long SPY_RECHECK_INTERVAL_MS = 15 * 60 * 1000; // Re-check SPY every 15 minutes when in WAIT mode
+    private static final long SPY_RECHECK_INTERVAL_MS = 30 * 60 * 1000;
     private static volatile long lastSpyCheckTime = 0;
     
     private static ScheduledExecutorService scheduler;
@@ -226,6 +226,9 @@ public class DailyTradingSimulator {
         public Boolean spyAboveSma20;
         public Boolean marketWaitMode;
         public String marketWaitReason;
+        public String marketDataStatus;
+        public long marketDataAgeMinutes = -1;
+        public long marketDataCheckedAtEpochMs;
 
         // Daily Regime Detection (ADX / VWAP / ATR)
         public String dailyRegime;         // "TRENDING" or "CHOPPY"
@@ -266,13 +269,18 @@ public class DailyTradingSimulator {
         boolean abovePrevClose;
         Boolean aboveSma20;
         boolean waitMode;
+        boolean dataValid;
+        long checkedAtEpochMs;
+        String dataReason;
         String reason;
         DailyRegimeResult dailyRegime;
     }
 
     private static SpyMarketRegime computeSpyMarketRegime(MonitoringAlphaVantageClient av) {
         SpyMarketRegime r = new SpyMarketRegime();
+        r.checkedAtEpochMs = System.currentTimeMillis();
         r.reason = "";
+        boolean quoteValid = false;
         try {
             JsonNode spyQuote = av.globalQuote("SPY");
             if (spyQuote != null) {
@@ -284,20 +292,31 @@ public class DailyTradingSimulator {
                 r.prevClose = parseDouble(gq.path("08. previous close").asText(""));
                 String pct = gq.path("10. change percent").asText("").replace("%", "").trim();
                 if (!pct.isBlank()) r.changePct = parseDouble(pct);
+                else if (r.price > 0 && r.prevClose > 0) {
+                    r.changePct = ((r.price - r.prevClose) / r.prevClose) * 100.0;
+                }
+                quoteValid = r.price > 0 && r.prevClose > 0
+                    && Double.isFinite(r.price) && Double.isFinite(r.prevClose)
+                    && Double.isFinite(r.changePct);
             }
-        } catch (Exception ignore) {}
-
-        // Fallback if prev close missing
-        if (r.prevClose <= 0) r.prevClose = r.price;
+        } catch (Exception e) {
+            r.dataReason = "SPY GLOBAL_QUOTE failed: " + e.getMessage();
+        }
         r.abovePrevClose = r.price > r.prevClose;
 
         // SMA20 from daily closes
         final JsonNode[] dailyNodeHolder = new JsonNode[1];
+        String dailyReason = null;
         try {
             JsonNode daily = av.timeSeriesDaily("SPY");
             dailyNodeHolder[0] = daily;
             if (daily != null) {
+                String staleReason = DailyBarFreshness.rejectionReason(daily.toString(), ZonedDateTime.now(NY_ZONE));
+                if (staleReason != null) {
+                    dailyReason = staleReason;
+                }
                 JsonNode ts = daily.path("Time Series (Daily)");
+                if (ts.isMissingNode()) ts = daily.path("Time Series (Daily) - DATA DELAYED BY 15 MINUTES");
                 if (ts != null && !ts.isMissingNode() && ts.fields().hasNext()) {
                     List<String> keys = new ArrayList<>();
                     ts.fieldNames().forEachRemaining(keys::add);
@@ -318,31 +337,53 @@ public class DailyTradingSimulator {
                     }
                 }
             }
-        } catch (Exception ignore) {}
-
-        boolean waitByDrop = r.changePct <= MARKET_WAIT_SPY_DROP_PCT;
-        boolean waitByTrend;
-        if (r.aboveSma20 != null) {
-            waitByTrend = !r.aboveSma20;
-        } else {
-            // If we cannot compute SMA20, fall back to previous close
-            waitByTrend = !r.abovePrevClose;
+        } catch (Exception e) {
+            dailyReason = "SPY TIME_SERIES_DAILY failed: " + e.getMessage();
         }
-        r.waitMode = waitByDrop || waitByTrend;
-        if (r.waitMode) {
-            if (waitByDrop) {
-                r.reason = "WAIT: SPY down " + String.format("%.2f", r.changePct) + "%";
-            } else {
-                r.reason = (r.aboveSma20 != null)
-                    ? "WAIT: SPY below SMA" + SPY_SMA_PERIOD
-                    : "WAIT: SPY below prev close";
-            }
+
+        r.dataValid = quoteValid && r.sma20 != null && dailyReason == null;
+        if (!r.dataValid) {
+            r.dataReason = r.dataReason != null ? r.dataReason
+                : dailyReason != null ? "SPY daily bars rejected: " + dailyReason
+                : !quoteValid ? "SPY quote missing valid price/previous close"
+                : "SPY SMA20 unavailable";
+            r.waitMode = true;
+            r.reason = "UNKNOWN: " + r.dataReason;
         } else {
-            r.reason = "GO: Market OK";
+            boolean waitByDrop = r.changePct <= MARKET_WAIT_SPY_DROP_PCT;
+            boolean waitByTrend = !r.aboveSma20;
+            r.waitMode = waitByDrop || waitByTrend;
+            if (r.waitMode) {
+                if (waitByDrop) {
+                    r.reason = "WAIT: SPY down " + String.format("%.2f", r.changePct) + "%";
+                } else {
+                    r.reason = "WAIT: SPY below SMA" + SPY_SMA_PERIOD;
+                }
+            } else {
+                r.reason = "GO: Market OK";
+            }
         }
         // Compute daily regime (TRENDING vs CHOPPY) from the already-fetched daily data
         r.dailyRegime = computeDailyRegimeFromData(dailyNodeHolder[0]);
+        log("[DailyTradingSimulator][REGIME] checked="
+            + ZonedDateTime.now(NY_ZONE).format(DateTimeFormatter.ISO_ZONED_DATE_TIME)
+            + " | quote=Alpha Vantage GLOBAL_QUOTE (15-min delayed) | daily=Alpha Vantage TIME_SERIES_DAILY"
+            + " | VIX=not-used | SPY=$" + String.format("%.2f", r.price)
+            + " | prevClose=$" + String.format("%.2f", r.prevClose)
+            + " | SMA20=" + (r.sma20 == null ? "unavailable" : "$" + String.format("%.2f", r.sma20))
+            + " | dailyChange=" + String.format("%+.2f%%", r.changePct)
+            + " | decision=" + (r.dataValid ? (r.waitMode ? "WAIT" : "GO") : "UNKNOWN")
+            + " | reason=" + r.reason);
         return r;
+    }
+
+    private static boolean isSpyRegimeUsableNow(SpyMarketRegime regime) {
+        if (regime == null || !regime.dataValid) return false;
+        ZonedDateTime now = ZonedDateTime.now(NY_ZONE);
+        boolean marketHours = now.getDayOfWeek().getValue() <= 5
+            && !now.toLocalTime().isBefore(LocalTime.of(9, 30))
+            && now.toLocalTime().isBefore(LocalTime.of(16, 0));
+        return !marketHours || System.currentTimeMillis() - regime.checkedAtEpochMs <= SPY_RECHECK_INTERVAL_MS;
     }
 
     // ---- Rejection counters (reset each scan run, accessed single-threaded per scan) ----
@@ -1046,6 +1087,9 @@ public class DailyTradingSimulator {
                         store.spyAboveSma20 = spyRegimeHolder[0].aboveSma20;
                         store.marketWaitMode = spyRegimeHolder[0].waitMode;
                         store.marketWaitReason = spyRegimeHolder[0].reason;
+                        store.marketDataStatus = spyRegimeHolder[0].dataValid ? "CURRENT" : "UNKNOWN";
+                        store.marketDataAgeMinutes = 0;
+                        store.marketDataCheckedAtEpochMs = System.currentTimeMillis();
                         // Daily Regime (TRENDING / CHOPPY)
                         DailyRegimeResult dr = spyRegimeHolder[0].dailyRegime;
                         if (dr != null) {
@@ -1182,9 +1226,9 @@ public class DailyTradingSimulator {
                 // Assign candidates to variants (prevent duplicates per (ticker, variantId))
                 Map<String, Integer> variantTradeCount = new HashMap<>();
 
-                // Re-check SPY if in WAIT mode and 15 minutes have passed
-                if (spyRegimeHolder[0].waitMode && (System.currentTimeMillis() - lastSpyCheckTime) >= SPY_RECHECK_INTERVAL_MS) {
-                    log("[DailyTradingSimulator] Re-checking SPY (15 min passed, was in WAIT mode)...");
+                // Refresh the quote before candidate execution if the diagnostic is older than 30 minutes.
+                if ((System.currentTimeMillis() - lastSpyCheckTime) >= SPY_RECHECK_INTERVAL_MS) {
+                    log("[DailyTradingSimulator] Re-checking SPY regime (30-minute refresh interval)...");
                     spyRegimeHolder[0] = computeSpyMarketRegime(av);
                     lastSpyCheckTime = System.currentTimeMillis();
                     spyChangeHolder[0] = spyRegimeHolder[0].changePct;
@@ -1201,6 +1245,9 @@ public class DailyTradingSimulator {
                             store.spyAboveSma20 = spyRegimeHolder[0].aboveSma20;
                             store.marketWaitMode = spyRegimeHolder[0].waitMode;
                             store.marketWaitReason = spyRegimeHolder[0].reason;
+                            store.marketDataStatus = spyRegimeHolder[0].dataValid ? "CURRENT" : "UNKNOWN";
+                            store.marketDataAgeMinutes = 0;
+                            store.marketDataCheckedAtEpochMs = System.currentTimeMillis();
                             saveStore();
                         }
                     }
@@ -1222,7 +1269,8 @@ public class DailyTradingSimulator {
                             String key = c.ticker + "_" + variant.id;
                             if (variantTradeCount.containsKey(key)) continue;
 
-                            if (store.marketGuardEnabled && spyRegimeHolder[0].waitMode) {
+                            if (!isSpyRegimeUsableNow(spyRegimeHolder[0])
+                                    || (store.marketGuardEnabled && spyRegimeHolder[0].waitMode)) {
                                 countRej("WAIT MODE");
                                 log("[DailyTradingSimulator] WAIT MODE (" + spyRegimeHolder[0].reason + ") - skipping new MOMENTUM position for " + c.ticker);
                                 continue;
@@ -1255,7 +1303,8 @@ public class DailyTradingSimulator {
                             String key = c.ticker + "_" + variant.id;
                             if (variantTradeCount.containsKey(key)) continue;
 
-                            if (store.marketGuardEnabled && spyRegimeHolder[0].waitMode) {
+                            if (!isSpyRegimeUsableNow(spyRegimeHolder[0])
+                                    || (store.marketGuardEnabled && spyRegimeHolder[0].waitMode)) {
                                 countRej("WAIT MODE");
                                 log("[DailyTradingSimulator] WAIT MODE (" + spyRegimeHolder[0].reason + ") - skipping new SWING position for " + c.ticker);
                                 continue;
@@ -1295,7 +1344,8 @@ public class DailyTradingSimulator {
                             String key = c.ticker + "_" + variant.id;
                             if (variantTradeCount.containsKey(key)) continue;
 
-                            if (store.marketGuardEnabled && spyRegimeHolder[0].waitMode) {
+                            if (!isSpyRegimeUsableNow(spyRegimeHolder[0])
+                                    || (store.marketGuardEnabled && spyRegimeHolder[0].waitMode)) {
                                 countRej("WAIT MODE");
                                 log("[DailyTradingSimulator] WAIT MODE (" + spyRegimeHolder[0].reason + ") - skipping new INTRADAY position for " + c.ticker);
                                 continue;
@@ -1341,7 +1391,8 @@ public class DailyTradingSimulator {
                                 String key = c.ticker + "_" + variant.id;
                                 if (variantTradeCount.containsKey(key)) continue;
 
-                                if (store.marketGuardEnabled && spyRegimeHolder[0].waitMode) {
+                                if (!isSpyRegimeUsableNow(spyRegimeHolder[0])
+                                        || (store.marketGuardEnabled && spyRegimeHolder[0].waitMode)) {
                                     log("[DailyTradingSimulator] WAIT MODE (" + spyRegimeHolder[0].reason + ") - skipping SUCCESS_2026 position for " + c.ticker);
                                     continue;
                                 }
@@ -1679,20 +1730,30 @@ public class DailyTradingSimulator {
         double avgDailyVol = totalVol > 0 ? totalVol * 0.5 : 1_000_000;
 
         double prevDayHigh = 0, prevDayLow = 0, prevDayClose = 0;
+        JsonNode daily = av.timeSeriesDaily(symbol);
+        if (daily == null) {
+            log("[DailyTradingSimulator][DATA REJECT] " + symbol + " | no daily response");
+            return null;
+        }
+        String freshnessRejection = DailyBarFreshness.rejectionReason(daily.toString(), ZonedDateTime.now(NY_ZONE));
+        if (freshnessRejection != null) {
+            log("[DailyTradingSimulator][DATA REJECT] " + symbol + " | " + freshnessRejection);
+            return null;
+        }
         try {
-            JsonNode daily = av.timeSeriesDaily(symbol);
-            if (daily != null) {
-                JsonNode dailyTs = daily.path("Time Series (Daily)");
-                if (dailyTs != null && !dailyTs.isMissingNode()) {
-                    List<String> dailyKeys = new ArrayList<>();
-                    dailyTs.fieldNames().forEachRemaining(dailyKeys::add);
-                    Collections.sort(dailyKeys, Collections.reverseOrder());
-                    if (dailyKeys.size() >= 2) {
-                        JsonNode prevDay = dailyTs.path(dailyKeys.get(1));
-                        prevDayHigh = parseDouble(prevDay.path("2. high").asText(""));
-                        prevDayLow = parseDouble(prevDay.path("3. low").asText(""));
-                        prevDayClose = parseDouble(prevDay.path("4. close").asText(""));
-                    }
+            JsonNode dailyTs = daily.path("Time Series (Daily)");
+            if (dailyTs == null || dailyTs.isMissingNode() || !dailyTs.isObject()) {
+                dailyTs = daily.path("Time Series (Daily) - DATA DELAYED BY 15 MINUTES");
+            }
+            if (dailyTs != null && !dailyTs.isMissingNode() && dailyTs.isObject()) {
+                List<String> dailyKeys = new ArrayList<>();
+                dailyTs.fieldNames().forEachRemaining(dailyKeys::add);
+                Collections.sort(dailyKeys, Collections.reverseOrder());
+                if (dailyKeys.size() >= 2) {
+                    JsonNode prevDay = dailyTs.path(dailyKeys.get(1));
+                    prevDayHigh = parseDouble(prevDay.path("2. high").asText(""));
+                    prevDayLow = parseDouble(prevDay.path("3. low").asText(""));
+                    prevDayClose = parseDouble(prevDay.path("4. close").asText(""));
                 }
             }
         } catch (Exception ignore) {}
@@ -2253,15 +2314,29 @@ public class DailyTradingSimulator {
             summary.put("avgPnLPct", totalTrades > 0 ? totalPnLPct / totalTrades : 0);
             summary.put("openPositions", getOpenTrades().size());
 
+            long marketDataAge = store.marketDataCheckedAtEpochMs > 0
+                ? TimeUnit.MILLISECONDS.toMinutes(Math.max(0,
+                    System.currentTimeMillis() - store.marketDataCheckedAtEpochMs)) : -1;
+            boolean marketHours = ZonedDateTime.now(NY_ZONE).getDayOfWeek().getValue() <= 5
+                && !ZonedDateTime.now(NY_ZONE).toLocalTime().isBefore(LocalTime.of(9, 30))
+                && ZonedDateTime.now(NY_ZONE).toLocalTime().isBefore(LocalTime.of(16, 0));
+            String marketDataStatus = store.marketDataStatus == null ? "UNKNOWN" : store.marketDataStatus;
+            if (marketHours && (marketDataAge < 0 || marketDataAge > TimeUnit.MILLISECONDS.toMinutes(SPY_RECHECK_INTERVAL_MS))) {
+                marketDataStatus = "UNKNOWN";
+            }
             summary.put("marketCheckedAtNy", store.marketCheckedAtNy);
+            summary.put("marketDataStatus", marketDataStatus);
+            summary.put("marketDataAgeMinutes", marketDataAge);
             summary.put("spyChangePct", store.spyChangePct != null ? store.spyChangePct : 0.0);
             summary.put("spyPrice", store.spyPrice);
             summary.put("spyPrevClose", store.spyPrevClose);
             summary.put("spySma20", store.spySma20);
             summary.put("spyAbovePrevClose", store.spyAbovePrevClose);
             summary.put("spyAboveSma20", store.spyAboveSma20);
-            summary.put("marketWaitMode", store.marketWaitMode != null && store.marketWaitMode);
-            summary.put("marketWaitReason", store.marketWaitReason);
+            summary.put("marketWaitMode", "UNKNOWN".equals(marketDataStatus)
+                || (store.marketWaitMode != null && store.marketWaitMode));
+            summary.put("marketWaitReason", "UNKNOWN".equals(marketDataStatus)
+                ? "UNKNOWN: stale or unavailable market data" : store.marketWaitReason);
             summary.put("dailyRegime", store.dailyRegime != null ? store.dailyRegime : "UNKNOWN");
             summary.put("regimeAdx", store.regimeAdx);
             summary.put("regimeSpyAboveVwap", store.regimeSpyAboveVwap);

@@ -36,6 +36,7 @@
       "id": "M2_CONSERVATIVE",
       "name": "Conservative Momentum",
       "nameHe": "מומנטום שמרני",
+      "disabled": true,
       "description": "SMA200 required, wider stops, RS leader focus",
       "stocksPerVariant": 2,
       "entryFilters": {

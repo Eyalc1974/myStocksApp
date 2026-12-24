@@ -276,6 +276,10 @@ public class LongTermCandidateFinder {
         return new ArrayList<>(all);
     }
 
+    static List<String> getAllSectorTickersRawForAudit() {
+        return getAllSectorTickersRaw();
+    }
+
     /**
      * Get scan universe.
      * - Cold cache (< 50 entries): returns full universe to build the RS ranking.
@@ -283,7 +287,7 @@ public class LongTermCandidateFinder {
      *   This skips stocks well below their MAs that rarely generate BUY signals.
      */
     public static List<String> getAllSectorTickers() {
-        List<String> all = getAllSectorTickersRaw();
+        List<String> all = TradableUniverseAudit.filter(getAllSectorTickersRaw());
         if (rsScoreCache.size() < 50) {
             return all; // first scan — process everything to warm up the cache
         }
@@ -638,7 +642,7 @@ public class LongTermCandidateFinder {
                 }
             }
         }
-        return new ArrayList<>(uniq);
+        return TradableUniverseAudit.filter(uniq);
     }
 
     // Throttling and batch size controls to respect Alpha Vantage Premium 75 limits
