@@ -3,6 +3,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
 import java.net.URI;
+import java.net.URLEncoder;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
@@ -16,6 +17,7 @@ import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.locks.ReentrantLock;
 
@@ -192,6 +194,27 @@ public class AlpacaTradingClient {
 
     public List<JsonNode> getOpenOrdersOrThrow() throws Exception {
         return toJsonList(get("/v2/orders?status=open&nested=false"));
+    }
+
+    public List<JsonNode> getClosedOrdersOrThrow() throws Exception {
+        List<JsonNode> orders = new ArrayList<>();
+        Set<String> pageTokens = new java.util.HashSet<>();
+        String pageToken = null;
+        while (true) {
+            String path = "/v2/orders?status=closed&limit=500&nested=true&direction=desc";
+            if (pageToken != null) {
+                path += "&page_token=" + URLEncoder.encode(pageToken, StandardCharsets.UTF_8);
+            }
+            List<JsonNode> page = toJsonList(get(path));
+            orders.addAll(page);
+            if (page.size() < 500) return orders;
+
+            String nextPageToken = page.get(page.size() - 1).path("id").asText("");
+            if (nextPageToken.isBlank() || !pageTokens.add(nextPageToken)) {
+                throw new IllegalStateException("Alpaca closed-order pagination returned an invalid cursor");
+            }
+            pageToken = nextPageToken;
+        }
     }
 
     private List<JsonNode> toJsonList(JsonNode response) {

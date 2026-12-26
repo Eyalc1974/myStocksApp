@@ -279,6 +279,7 @@ public class AIToolAgent {
         public boolean partialExitDone = false; // true after 1R partial exit fires intraday
         public double partialExitPrice = 0;     // price at which partial exit was executed
         public String alpacaOrderId; // Order ID from Alpaca (when using real trading)
+        public String alpacaExitOrderId;
         // Strategy attribution — stored for post-trade performance analysis
         public int entryScore;           // total score at entry (out of 12)
         public int entryVolumeScore;
@@ -568,6 +569,7 @@ public class AIToolAgent {
         public Map<String, AgentConfig> agents = new ConcurrentHashMap<>();
         public Map<String, List<Trade>> tradeHistory = new ConcurrentHashMap<>();
         public Map<String, AgentPerformance> performance = new ConcurrentHashMap<>();
+        public Set<String> processedAlpacaSellOrderIds = new HashSet<>();
         public List<PendingSignal> pendingSignals = new CopyOnWriteArrayList<>(); // Watchlist: scored signals waiting for trigger
         public List<SignalCooldown> signalCooldowns = new CopyOnWriteArrayList<>();
         public String lastRunTime;
@@ -1125,6 +1127,30 @@ public class AIToolAgent {
                             " | " + agentId + " | real position remains open; refusing outside regular market hours");
                         continue;
                     }
+
+                    if (tradingManagerInitialized && TradingManager.isRealTrading()
+                            && trade.alpacaOrderId != null) {
+                        AlpacaTradingClient alpacaClient = TradingManager.getAlpacaClient();
+                        if (alpacaClient == null) {
+                            writeScanLog("[EOD SKIP] " + trade.ticker + " | " + agentId
+                                + " — Alpaca client unavailable; no quote or sell requested");
+                            continue;
+                        }
+                        double brokerQuantity;
+                        try {
+                            brokerQuantity = alpacaClient.getLongPositionQuantity(trade.ticker);
+                        } catch (Exception e) {
+                            writeScanLog("[EOD SKIP] " + trade.ticker + " | " + agentId
+                                + " — Alpaca quantity check failed: " + e.getMessage());
+                            continue;
+                        }
+                        if (brokerQuantity <= 0) {
+                            writeScanLog("[EOD SKIP] " + trade.ticker + " | " + agentId
+                                + " — Alpaca reports no long position; reconciling before any quote request");
+                            reconcileTrackedPositions("EOD_PRE_QUOTE");
+                            continue;
+                        }
+                    }
                     
                     try {
                         // Fetch current price for this ticker
@@ -1145,6 +1171,7 @@ public class AIToolAgent {
                         double priorProfitLoss = trade.profitLoss;
                         double priorProfitLossPct = trade.profitLossPct;
                         String priorCloseReason = trade.closeReason;
+                        boolean brokerFillConfirmed = false;
                         if (intradaySystem) {
                             double quotePrice;
                             if (realIntradayPosition) {
@@ -1170,14 +1197,26 @@ public class AIToolAgent {
                                         + " — guarded broker sell failed; position remains open");
                                     continue;
                                 }
+                                trade.alpacaExitOrderId = sell.orderId;
+                                if (!reconcileSubmittedSellFill(trade, sell.orderId)) {
+                                    writeScanLog("[EOD INTRADAY EXIT PENDING] " + trade.ticker + " | " + agentId
+                                        + " | order=" + sell.orderId
+                                        + " — awaiting a full broker fill; local position remains open");
+                                    saveState();
+                                    continue;
+                                }
+                                brokerFillConfirmed = true;
+                                currentPrice = trade.exitPrice;
                             }
-                            trade.exitPrice = currentPrice;
-                            trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
-                            trade.profitLoss = (currentPrice - trade.entryPrice) * trade.quantity;
-                            trade.profitLossPct = trade.entryPrice > 0
-                                ? ((currentPrice - trade.entryPrice) / trade.entryPrice) * 100 : 0;
-                            trade.status = trade.profitLoss >= 0 ? "CLOSED_WIN" : "CLOSED_LOSS";
-                            trade.closeReason = "INTRADAY_EOD";
+                            if (!brokerFillConfirmed) {
+                                trade.exitPrice = currentPrice;
+                                trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+                                trade.profitLoss = (currentPrice - trade.entryPrice) * trade.quantity;
+                                trade.profitLossPct = trade.entryPrice > 0
+                                    ? ((currentPrice - trade.entryPrice) / trade.entryPrice) * 100 : 0;
+                                trade.status = trade.profitLoss >= 0 ? "CLOSED_WIN" : "CLOSED_LOSS";
+                                trade.closeReason = "INTRADAY_EOD";
+                            }
                             writeScanLog(String.format("[EOD INTRADAY EXIT] %s | %s | quote=$%.2f | P/L=$%+.2f",
                                 trade.ticker, agentId, currentPrice, trade.profitLoss));
                         }
@@ -1189,8 +1228,10 @@ public class AIToolAgent {
                             ? highPricesEOD.get(highPricesEOD.size() - 1) : currentPrice;
                         
                         // Set exit price and time
-                        trade.exitPrice = currentPrice;
-                        trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+                        if (!brokerFillConfirmed) {
+                            trade.exitPrice = currentPrice;
+                            trade.exitTime = ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+                        }
                         
                         // === PARTIAL EXIT AT 1R (if agent has partialExitAt1R: true) ===
                         // Sell 50% at 1R profit, move stop to break-even, trail the rest
@@ -1296,6 +1337,7 @@ public class AIToolAgent {
                         if (!intradaySystem && trade.status.startsWith("CLOSED")
                                 && tradingManagerInitialized && TradingManager.isRealTrading()
                                 && trade.alpacaOrderId != null) {
+                            String requestedCloseReason = trade.closeReason;
                             TradingManager.TradeRecord sell = TradingManager.sell(
                                 trade.ticker, trade.quantity, trade.exitPrice, trade.closeReason);
                             if (sell == null || "FAILED".equalsIgnoreCase(sell.status)) {
@@ -1311,6 +1353,22 @@ public class AIToolAgent {
                             }
                             System.out.println("[AIToolAgent] Alpaca SELL order placed: " + trade.ticker +
                                 " | Order ID: " + sell.orderId);
+                            trade.status = "OPEN";
+                            trade.exitPrice = priorExitPrice;
+                            trade.exitTime = priorExitTime;
+                            trade.profitLoss = priorProfitLoss;
+                            trade.profitLossPct = priorProfitLossPct;
+                            trade.closeReason = requestedCloseReason;
+                            trade.alpacaExitOrderId = sell.orderId;
+                            if (!reconcileSubmittedSellFill(trade, sell.orderId)) {
+                                writeScanLog("[EOD SELL PENDING] " + trade.ticker + " | " + agentId
+                                    + " | order=" + sell.orderId
+                                    + " — awaiting a full broker fill; local position remains open");
+                                saveState();
+                                continue;
+                            }
+                            brokerFillConfirmed = true;
+                            currentPrice = trade.exitPrice;
                         }
                         
                         // Log the trade close
@@ -1350,6 +1408,7 @@ public class AIToolAgent {
             
             // Save state after closing all positions
             saveState();
+            saveHistory();
         }
         
         int remainingIntradayPositions = 0;
@@ -1405,20 +1464,31 @@ public class AIToolAgent {
             for (JsonNode position : client.getOpenPositionsOrThrow()) {
                 String symbol = position.path("symbol").asText("").trim().toUpperCase(Locale.ROOT);
                 double quantity = position.path("qty").asDouble(0);
-                if (!symbol.isEmpty() && Double.isFinite(quantity) && quantity > 0) {
-                    brokerQuantities.put(symbol, quantity);
+                if (!symbol.isEmpty() && Double.isFinite(quantity) && Math.abs(quantity) > 0.001) {
+                    brokerQuantities.put(symbol, Math.abs(quantity));
                 }
             }
+            List<JsonNode> closedOrders = new ArrayList<>();
+            for (JsonNode order : client.getClosedOrdersOrThrow()) {
+                collectOrderTree(order, closedOrders);
+            }
+            closedOrders.sort(Comparator.comparing(order -> order.path("filled_at").asText("")));
 
             Map<String, Double> trackedQuantities = new HashMap<>();
             Set<String> seenAlpacaOrders = new HashSet<>();
+            List<Map.Entry<String, Trade>> newlyClosed = new ArrayList<>();
+            List<String> newlyQuarantined = new ArrayList<>();
             boolean deduplicated = false;
+            boolean reconciled = false;
             synchronized (LOCK) {
+                if (systemState.processedAlpacaSellOrderIds == null) {
+                    systemState.processedAlpacaSellOrderIds = new HashSet<>();
+                }
                 for (Map.Entry<String, List<Trade>> entry : systemState.tradeHistory.entrySet()) {
                     for (Trade trade : entry.getValue()) {
                         if (!"OPEN".equals(trade.status)) continue;
-                        if (trade.alpacaOrderId != null && !trade.alpacaOrderId.isBlank()
-                                && !seenAlpacaOrders.add(trade.alpacaOrderId)) {
+                        if (trade.alpacaOrderId == null || trade.alpacaOrderId.isBlank()) continue;
+                        if (!seenAlpacaOrders.add(trade.alpacaOrderId)) {
                             trade.status = "DUPLICATE";
                             trade.closeReason = "DUPLICATE_ALPACA_ORDER";
                             deduplicated = true;
@@ -1427,10 +1497,37 @@ public class AIToolAgent {
                                 + " — excluded from active tracking");
                             continue;
                         }
-                        trackedQuantities.merge(trade.ticker.toUpperCase(Locale.ROOT), trade.quantity, Double::sum);
+
+                        String symbol = trade.ticker.toUpperCase(Locale.ROOT);
+                        if (brokerQuantities.getOrDefault(symbol, 0.0) <= 0) {
+                            JsonNode matchingSell = closedOrders.stream()
+                                .filter(order -> isMatchingFilledSell(trade, order,
+                                    systemState.processedAlpacaSellOrderIds))
+                                .findFirst().orElse(null);
+                            if (matchingSell != null && applyFilledSellOrder(trade, matchingSell)) {
+                                String sellOrderId = matchingSell.path("id").asText();
+                                systemState.processedAlpacaSellOrderIds.add(sellOrderId);
+                                newlyClosed.add(new AbstractMap.SimpleEntry<>(entry.getKey(), trade));
+                                reconciled = true;
+                                writeScanLog("[POSITION RECONCILE][" + stage + "] CLOSED " + symbol
+                                    + " | " + entry.getKey() + " | sell order=" + sellOrderId
+                                    + " | fill=$" + String.format("%.4f", trade.exitPrice)
+                                    + " at " + trade.exitTime);
+                            } else {
+                                trade.status = "QUARANTINED";
+                                trade.closeReason = "BROKER_FLAT_NO_MATCHING_SELL_FILL";
+                                newlyQuarantined.add(symbol);
+                                reconciled = true;
+                                writeScanLog("[POSITION RECONCILE][" + stage + "] QUARANTINED " + symbol
+                                    + " | " + entry.getKey()
+                                    + " — broker quantity is zero and no matching filled sell order was found");
+                            }
+                            continue;
+                        }
+                        trackedQuantities.merge(symbol, trade.quantity, Double::sum);
                     }
                 }
-                if (deduplicated) saveState();
+                if (deduplicated || reconciled) saveState();
             }
 
             Set<String> symbols = new HashSet<>(trackedQuantities.keySet());
@@ -1447,10 +1544,104 @@ public class AIToolAgent {
             }
             writeScanLog("[POSITION RECONCILE][" + stage + "] tracked symbols="
                 + trackedQuantities.size() + " | Alpaca open symbols=" + brokerQuantities.size());
+
+            for (Map.Entry<String, Trade> closed : newlyClosed) {
+                updatePerformance(closed.getKey(), closed.getValue());
+            }
+            if (deduplicated || reconciled) {
+                saveState();
+                saveHistory();
+            }
+            if (!newlyQuarantined.isEmpty()) {
+                String symbolsToAlert = String.join(", ", new TreeSet<>(newlyQuarantined));
+                sendDiscord("⚠️ **Alpaca position reconciliation quarantine**\n"
+                    + "Broker reports zero quantity but no matching filled sell order was found for: "
+                    + symbolsToAlert + ". Local records were quarantined; no broker orders were placed.");
+            }
             return true;
         } catch (Exception e) {
             writeScanLog("[POSITION RECONCILE][" + stage + "] failed: " + e.getMessage());
             return false;
+        }
+    }
+
+    private static void collectOrderTree(JsonNode order, List<JsonNode> orders) {
+        orders.add(order);
+        JsonNode legs = order.path("legs");
+        if (legs.isArray()) {
+            legs.forEach(leg -> collectOrderTree(leg, orders));
+        }
+    }
+
+    static boolean isMatchingFilledSell(Trade trade, JsonNode order, Set<String> processedOrderIds) {
+        if (trade == null || order == null || processedOrderIds == null
+                || trade.ticker == null || trade.ticker.isBlank()
+                || !Double.isFinite(trade.quantity) || trade.quantity <= 0
+                || !"OPEN".equals(trade.status)) return false;
+        String orderId = order.path("id").asText("");
+        if (orderId.isBlank() || processedOrderIds.contains(orderId)
+                || !"filled".equalsIgnoreCase(order.path("status").asText(""))
+                || !"sell".equalsIgnoreCase(order.path("side").asText(""))
+                || !trade.ticker.equalsIgnoreCase(order.path("symbol").asText(""))) return false;
+        double filledQuantity = order.path("filled_qty").asDouble(0);
+        double filledPrice = order.path("filled_avg_price").asDouble(0);
+        if (!Double.isFinite(filledQuantity) || !Double.isFinite(filledPrice)
+                || filledPrice <= 0 || Math.abs(filledQuantity - trade.quantity) > 0.001) return false;
+        Instant fillTime = parseBrokerTimestamp(order.path("filled_at").asText(""));
+        Instant entryTime = parseBrokerTimestamp(trade.entryTime);
+        return fillTime != null && entryTime != null && !fillTime.isBefore(entryTime);
+    }
+
+    static boolean applyFilledSellOrder(Trade trade, JsonNode order) {
+        if (trade == null || order == null || !"OPEN".equals(trade.status)
+                || !Double.isFinite(trade.entryPrice)) return false;
+        String orderId = order.path("id").asText("");
+        double fillPrice = order.path("filled_avg_price").asDouble(0);
+        Instant fillTime = parseBrokerTimestamp(order.path("filled_at").asText(""));
+        if (orderId.isBlank() || fillPrice <= 0 || !Double.isFinite(fillPrice) || fillTime == null) return false;
+
+        trade.alpacaExitOrderId = orderId;
+        trade.exitPrice = fillPrice;
+        trade.exitTime = fillTime.toString();
+        trade.profitLoss = (fillPrice - trade.entryPrice) * trade.quantity;
+        trade.profitLossPct = trade.entryPrice > 0
+            ? ((fillPrice - trade.entryPrice) / trade.entryPrice) * 100 : 0;
+        trade.status = trade.profitLoss >= 0 ? "CLOSED_WIN" : "CLOSED_LOSS";
+        if (trade.closeReason == null || trade.closeReason.isBlank()) {
+            trade.closeReason = "ALPACA_SELL_FILL";
+        }
+        return true;
+    }
+
+    private static boolean reconcileSubmittedSellFill(Trade trade, String orderId) throws Exception {
+        AlpacaTradingClient client = TradingManager.getAlpacaClient();
+        if (client == null || orderId == null || orderId.isBlank()) return false;
+        JsonNode order = client.getOrderOrThrow(orderId);
+        Set<String> processedIds = systemState.processedAlpacaSellOrderIds;
+        if (processedIds == null) {
+            processedIds = new HashSet<>();
+            systemState.processedAlpacaSellOrderIds = processedIds;
+        }
+        if (client.getLongPositionQuantity(trade.ticker) > 0.001
+                || !isMatchingFilledSell(trade, order, processedIds)
+                || !applyFilledSellOrder(trade, order)) {
+            return false;
+        }
+        processedIds.add(orderId);
+        saveState();
+        return true;
+    }
+
+    private static Instant parseBrokerTimestamp(String value) {
+        if (value == null || value.isBlank()) return null;
+        try {
+            return Instant.parse(value);
+        } catch (DateTimeException ignored) {
+            try {
+                return ZonedDateTime.parse(value).toInstant();
+            } catch (DateTimeException alsoIgnored) {
+                return null;
+            }
         }
     }
     
@@ -6195,6 +6386,10 @@ public class AIToolAgent {
                     tn.put("status", t.status);
                     tn.put("entryTime", t.entryTime);
                     tn.put("exitTime", t.exitTime);
+                    tn.put("quantity", t.quantity);
+                    tn.put("closeReason", t.closeReason);
+                    tn.put("alpacaOrderId", t.alpacaOrderId);
+                    tn.put("alpacaExitOrderId", t.alpacaExitOrderId);
                 }
             }
             
