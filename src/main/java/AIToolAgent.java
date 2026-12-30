@@ -188,10 +188,21 @@ public class AIToolAgent {
     static volatile String      lastRegimeDetail   = "";      // e.g. "SPY $540.00 | SMA20=$548.00 | Change=-2.3%"
     static volatile int         lastScanSignalCount = 0;      // signals found in the last scan (before regime filter)
     static volatile String      lastRegimeCheckTime = null;   // formatted HH:mm z of last check
+    private static volatile String lastRegimeDataDate;
     private static volatile long lastRegimeDataTimeMs;
+    private static volatile int lastRegimeConsecutiveFailures;
+    private static volatile boolean regimeStaleAlertSent;
     private static volatile Boolean lastRegimeAboveSma20;
     private static final long REGIME_MAX_AGE_MS = TimeUnit.MINUTES.toMillis(30);
+    private static final long REGIME_REFRESH_INTERVAL_MS = TimeUnit.MINUTES.toMillis(20);
+    private static final long REGIME_STALE_ALERT_AGE_MS = TimeUnit.MINUTES.toMillis(45);
     private static final double REGIME_SMA_HYSTERESIS_PCT = 0.10;
+    private static final ScheduledExecutorService regimeScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r);
+        t.setDaemon(true);
+        t.setName("aitool-regime-refresh");
+        return t;
+    });
     private static final ScheduledExecutorService scheduler = Executors.newScheduledThreadPool(2, r -> {
         Thread t = new Thread(r);
         t.setDaemon(true);
@@ -665,40 +676,7 @@ public class AIToolAgent {
             rotateScanLogIfNeeded(); // check immediately on startup
             scheduleLogRotation();
 
-            // Schedule 30-minute standalone SPY regime check (only during market hours, only when no scan is running)
-            // Sends Discord notification if the regime level changes (e.g. HEALTHY → VERY_WEAK)
-            scheduler.scheduleAtFixedRate(() -> {
-                try {
-                    if (!isMarketHours()) return;
-                    if (systemState != null && (systemState.running || topAgentsFullScanRunning)) return;
-                    System.out.println("[AIToolAgent] 30-min regime check: fetching SPY...");
-                    RegimeLevel prevRegime = lastKnownRegime;
-                    checkMarketRegime();
-                    RegimeLevel newRegime = lastKnownRegime;
-                    if (prevRegime != newRegime) {
-                        String detail = lastRegimeDetail;
-                        if (newRegime == RegimeLevel.VERY_WEAK) {
-                            sendDiscord("⛔ **Market Regime Changed: VERY WEAK**\n" +
-                                "SPY is below 20-day MA or down >2% today. **No new trades will be executed** to protect capital.\n" +
-                                (detail.isEmpty() ? "" : detail));
-                        } else if (newRegime == RegimeLevel.WEAK) {
-                            sendDiscord("⚠️ **Market Regime Changed: WEAK**\n" +
-                                "SPY shows mixed signals. Position sizes reduced to 50%.\n" +
-                                (detail.isEmpty() ? "" : detail));
-                        } else if (newRegime == RegimeLevel.HEALTHY) {
-                            sendDiscord("✅ **Market Regime Recovered: HEALTHY**\n" +
-                                "SPY is back above 20-day MA. Normal trading resumed.\n" +
-                                (detail.isEmpty() ? "" : detail));
-                        } else {
-                            sendDiscord("⛔ **Market Regime Unknown**\n" +
-                                "SPY market data is unavailable or stale. New trades are blocked.\n" +
-                                (detail.isEmpty() ? "" : detail));
-                        }
-                    }
-                } catch (Exception e) {
-                    System.err.println("[AIToolAgent] Standalone regime check error: " + e.getMessage());
-                }
-            }, 30, 30, TimeUnit.MINUTES);
+            startRegimeRefreshScheduler();
             
             // AUTO-RUN ON STARTUP: If market is currently open, run immediately
             if (isMarketHours()) {
@@ -3434,12 +3412,77 @@ public class AIToolAgent {
         CatalystData catalystData;
     }
 
-    private static RegimeLevel checkMarketRegime() {
+    private static void startRegimeRefreshScheduler() {
+        regimeScheduler.schedule(AIToolAgent::runScheduledRegimeRefresh, 0, TimeUnit.MILLISECONDS);
+    }
+
+    private static void runScheduledRegimeRefresh() {
+        long nextDelayMs = REGIME_REFRESH_INTERVAL_MS;
+        try {
+            if (isRegularMarketHoursNow()) {
+                RegimeLevel previousRegime = lastKnownRegime;
+                System.out.println("[AIToolAgent] Scheduled regime refresh: fetching SPY...");
+                RegimeLevel refreshedRegime = checkMarketRegime();
+                maybeAlertRegimeDataStale();
+                if (refreshedRegime == RegimeLevel.UNKNOWN) {
+                    long backoffMinutes = Math.min(15L,
+                        1L << Math.min(Math.max(0, lastRegimeConsecutiveFailures - 1), 4));
+                    nextDelayMs = TimeUnit.MINUTES.toMillis(backoffMinutes);
+                    System.err.println("[AIToolAgent] Regime refresh failed (" + lastRegimeConsecutiveFailures
+                        + " consecutive failure(s)); retrying in " + backoffMinutes + " minute(s)");
+                } else {
+                    notifyRegimeChange(previousRegime, refreshedRegime);
+                }
+            }
+        } catch (Exception e) {
+            RegimeLevel previousRegime = lastKnownRegime;
+            setUnknownRegime("scheduled regime refresh failed: " + e.getMessage());
+            maybeAlertRegimeDataStale();
+            nextDelayMs = TimeUnit.MINUTES.toMillis(1);
+            System.err.println("[AIToolAgent] Scheduled regime refresh error: " + e.getMessage());
+            notifyRegimeChange(previousRegime, RegimeLevel.UNKNOWN);
+        } finally {
+            regimeScheduler.schedule(AIToolAgent::runScheduledRegimeRefresh, nextDelayMs, TimeUnit.MILLISECONDS);
+        }
+    }
+
+    private static void maybeAlertRegimeDataStale() {
+        long dataAgeMs = lastRegimeDataTimeMs <= 0
+            ? -1 : Math.max(0, System.currentTimeMillis() - lastRegimeDataTimeMs);
+        if (isRegularMarketHoursNow() && dataAgeMs >= REGIME_STALE_ALERT_AGE_MS && !regimeStaleAlertSent) {
+            regimeStaleAlertSent = true;
+            String reason = "SPY regime data is " + TimeUnit.MILLISECONDS.toMinutes(dataAgeMs)
+                + " minutes old during market hours (45-minute alert threshold)";
+            writeScanLog("[REGIME ALERT] " + reason);
+            System.err.println("[AIToolAgent] REGIME ALERT: " + reason);
+            sendDiscord("⛔ **Market Regime Data Stale**\n" + reason + ". New trades are blocked.");
+        }
+    }
+
+    private static void notifyRegimeChange(RegimeLevel previousRegime, RegimeLevel newRegime) {
+        if (previousRegime == newRegime) return;
+        String detail = lastRegimeDetail;
+        if (newRegime == RegimeLevel.VERY_WEAK) {
+            sendDiscord("⛔ **Market Regime Changed: VERY WEAK**\n"
+                + "SPY is below 20-day MA or down >2% today. **No new trades will be executed** to protect capital.\n"
+                + detail);
+        } else if (newRegime == RegimeLevel.WEAK) {
+            sendDiscord("⚠️ **Market Regime Changed: WEAK**\n"
+                + "SPY shows mixed signals. Position sizes reduced to 50%.\n" + detail);
+        } else if (newRegime == RegimeLevel.HEALTHY) {
+            sendDiscord("✅ **Market Regime Recovered: HEALTHY**\n"
+                + "SPY is back above 20-day MA. Normal trading resumed.\n" + detail);
+        } else {
+            sendDiscord("⛔ **Market Regime Unknown**\n"
+                + "SPY market data is unavailable or stale. New trades are blocked.\n" + detail);
+        }
+    }
+
+    private static synchronized RegimeLevel checkMarketRegime() {
         ZonedDateTime checkedAt = ZonedDateTime.now(NY);
         lastRegimeCheckTime = checkedAt.format(DateTimeFormatter.ofPattern("HH:mm z"));
         try {
-            DataFetcher.setTicker("SPY");
-            String dailyJson = DataFetcher.fetchStockData();
+            String dailyJson = DataFetcher.fetchStockDataForTicker("SPY");
             if (dailyJson == null || dailyJson.isBlank()) {
                 return setUnknownRegime("SPY daily bars unavailable");
             }
@@ -3477,24 +3520,34 @@ public class AIToolAgent {
             double pctFromSma20 = ((livePrice - sma20) / sma20) * 100.0;
             boolean aboveSma20 = aboveSma20WithHysteresis(livePrice, sma20, lastRegimeAboveSma20);
             lastRegimeAboveSma20 = aboveSma20;
-            RegimeLevel level = classifyMarketRegime(aboveSma20, pctFromSma20, changePct);
+            RegimeLevel level = classifyMarketRegime(
+                aboveSma20, pctFromSma20, changePct, lastKnownRegime);
             String label = level == RegimeLevel.HEALTHY ? "HEALTHY"
                 : level == RegimeLevel.WEAK ? "WEAK"
                 : level == RegimeLevel.VERY_WEAK ? "VERY_WEAK" : "UNKNOWN";
             List<String> dailyDates = PriceJsonParser.extractDates(dailyJson);
             if (dailyDates.isEmpty()) return setUnknownRegime("SPY daily bars have no dates");
             LocalDate barDate = LocalDate.parse(dailyDates.get(dailyDates.size() - 1));
+            String quoteDataDate = parseGlobalQuoteDate(quoteJson);
             lastRegimeDataTimeMs = System.currentTimeMillis();
+            lastRegimeDataDate = quoteDataDate == null || quoteDataDate.isBlank()
+                ? barDate.toString() : quoteDataDate;
+            lastRegimeConsecutiveFailures = 0;
+            regimeStaleAlertSent = false;
             lastKnownRegime = level;
             lastRegimeDetail = String.format(
                 "SPY $%.2f | SMA20=$%.2f | SMA50=%s | Daily change=%+.2f%% | %s",
                 livePrice, sma20, sma50 > 0 ? String.format("$%.2f", sma50) : "unavailable",
                 changePct, label);
             writeScanLog(String.format(
-                "[REGIME] checked=%s | quoteSource=Alpha Vantage GLOBAL_QUOTE (15-min delayed) | dailySource=Alpha Vantage TIME_SERIES_DAILY | dailyBar=%s | SPY=$%.2f | SMA20=$%.2f | SMA50=%s | dailyChange=%+.2f%% | distanceFromSMA20=%+.2f%% | VIX=not-used (no spot VIX source) | thresholds=healthy:aboveSMA20 and change>-1%%; veryWeak:change<=-2%% or distance<=-2%%; SMA hysteresis=%.2f%% | decision=%s",
-                checkedAt.format(DateTimeFormatter.ISO_ZONED_DATE_TIME), barDate, livePrice, sma20,
+                "[REGIME] checked=%s | quoteSource=Alpha Vantage GLOBAL_QUOTE (15-min delayed; no quote timestamp provided) | dailySource=Alpha Vantage TIME_SERIES_DAILY | quoteDataDate=%s | dailyBar=%s | SPY=$%.2f | SMA20=$%.2f | SMA50=%s | dailyChange=%+.2f%% | distanceFromSMA20=%+.2f%% | VIX value=unavailable; VIX source=not configured | thresholds=healthy enter:aboveSMA20 and change> -%.1f%%; healthy retain:aboveSMA20 and change> -%.1f%%; veryWeak enter:change<= -%.1f%% or distance<= -%.1f%%; veryWeak retain:change<= -%.1f%% or distance<= -%.1f%%; hysteresis=%.2f percentage points; SMA hysteresis=%.2f%% | decision=%s",
+                checkedAt.format(DateTimeFormatter.ISO_ZONED_DATE_TIME), lastRegimeDataDate, barDate, livePrice, sma20,
                 sma50 > 0 ? String.format("$%.2f", sma50) : "unavailable", changePct,
-                pctFromSma20, REGIME_SMA_HYSTERESIS_PCT, level));
+                pctFromSma20,
+                1.0 - REGIME_SMA_HYSTERESIS_PCT, 1.0 + REGIME_SMA_HYSTERESIS_PCT,
+                2.0, 2.0, 2.0 - REGIME_SMA_HYSTERESIS_PCT, 2.0 - REGIME_SMA_HYSTERESIS_PCT,
+                REGIME_SMA_HYSTERESIS_PCT,
+                REGIME_SMA_HYSTERESIS_PCT, level));
             return level;
         } catch (Exception e) {
             return setUnknownRegime("SPY regime check failed: " + e.getMessage());
@@ -3504,10 +3557,29 @@ public class AIToolAgent {
     private static RegimeLevel setUnknownRegime(String reason) {
         lastKnownRegime = RegimeLevel.UNKNOWN;
         lastRegimeDetail = reason;
-        lastRegimeDataTimeMs = 0;
+        lastRegimeConsecutiveFailures++;
         writeScanLog("[REGIME] checked=" + ZonedDateTime.now(NY).format(DateTimeFormatter.ISO_ZONED_DATE_TIME)
-            + " | source=Alpha Vantage GLOBAL_QUOTE + TIME_SERIES_DAILY | VIX=not-used | decision=UNKNOWN | reason=" + reason);
+            + " | source=Alpha Vantage GLOBAL_QUOTE + TIME_SERIES_DAILY | VIX=unavailable (not configured)"
+            + " | decision=UNKNOWN | consecutiveFailures=" + lastRegimeConsecutiveFailures
+            + " | reason=" + reason);
+        if (lastRegimeConsecutiveFailures == 2) {
+            String alert = "SPY regime refresh has failed twice consecutively; new trades are blocked. Last error: " + reason;
+            writeScanLog("[REGIME ALERT] " + alert);
+            System.err.println("[AIToolAgent] REGIME ALERT: " + alert);
+            sendDiscord("⛔ **Market Regime Refresh Failing**\n" + alert);
+        }
         return RegimeLevel.UNKNOWN;
+    }
+
+    private static String parseGlobalQuoteDate(String quoteJson) {
+        try {
+            JsonNode root = JSON.readTree(quoteJson);
+            JsonNode quote = root.path("Global Quote");
+            String date = quote.path("07. latest trading day").asText();
+            return date.isBlank() ? null : date;
+        } catch (Exception e) {
+            return null;
+        }
     }
 
     private static double averageLast(List<Double> values, int count) {
@@ -3524,8 +3596,20 @@ public class AIToolAgent {
     }
 
     static RegimeLevel classifyMarketRegime(boolean aboveSma20, double distanceFromSma20Pct, double dailyChangePct) {
-        if (aboveSma20 && dailyChangePct > -1.0) return RegimeLevel.HEALTHY;
-        if (dailyChangePct <= -2.0 || distanceFromSma20Pct <= -2.0) return RegimeLevel.VERY_WEAK;
+        return classifyMarketRegime(aboveSma20, distanceFromSma20Pct, dailyChangePct, null);
+    }
+
+    static RegimeLevel classifyMarketRegime(boolean aboveSma20, double distanceFromSma20Pct,
+                                             double dailyChangePct, RegimeLevel previousRegime) {
+        double healthyThreshold = previousRegime == RegimeLevel.HEALTHY
+            ? -1.0 - REGIME_SMA_HYSTERESIS_PCT
+            : previousRegime == RegimeLevel.WEAK ? -1.0 + REGIME_SMA_HYSTERESIS_PCT : -1.0;
+        double veryWeakThreshold = previousRegime == RegimeLevel.VERY_WEAK
+            ? -2.0 + REGIME_SMA_HYSTERESIS_PCT : -2.0;
+        if (aboveSma20 && dailyChangePct > healthyThreshold) return RegimeLevel.HEALTHY;
+        if (dailyChangePct <= veryWeakThreshold || distanceFromSma20Pct <= veryWeakThreshold) {
+            return RegimeLevel.VERY_WEAK;
+        }
         return RegimeLevel.WEAK;
     }
 
@@ -3540,6 +3624,21 @@ public class AIToolAgent {
     private static long regimeDataAgeMinutes() {
         if (lastRegimeDataTimeMs <= 0) return -1;
         return Math.max(0, TimeUnit.MILLISECONDS.toMinutes(System.currentTimeMillis() - lastRegimeDataTimeMs));
+    }
+
+    static String regimeEntryBlockReason(RegimeLevel regime, long dataTimestampMs, ZonedDateTime now) {
+        if (dataTimestampMs <= 0) return "regime data unavailable";
+        long ageMs = Math.max(0, now.toInstant().toEpochMilli() - dataTimestampMs);
+        if (ageMs > REGIME_MAX_AGE_MS) {
+            long ageMinutes = TimeUnit.MILLISECONDS.toMinutes(ageMs);
+            long remainingSeconds = TimeUnit.MILLISECONDS.toSeconds(ageMs)
+                - TimeUnit.MINUTES.toSeconds(ageMinutes);
+            return String.format("regime data stale: age=%dm%02ds, allowed=%dm",
+                ageMinutes, remainingSeconds, TimeUnit.MILLISECONDS.toMinutes(REGIME_MAX_AGE_MS));
+        }
+        if (regime == RegimeLevel.UNKNOWN) return "regime unknown";
+        if (regime == RegimeLevel.VERY_WEAK) return "regime very weak";
+        return null;
     }
 
     private static IndicatorData computeIndicators(String ticker, String json) {
@@ -5586,6 +5685,14 @@ public class AIToolAgent {
     private static final Object TRADE_EXECUTION_LOCK = new Object();
 
     private static Trade executeTradeLocked(AgentConfig agent, String ticker, TradeDecision decision) {
+        String regimeBlockReason = regimeEntryBlockReason(
+            lastKnownRegime, lastRegimeDataTimeMs, ZonedDateTime.now(NY));
+        if (regimeBlockReason != null) {
+            writeScanLog("[ENTRY BLOCKED] " + ticker + " | "
+                + (agent == null ? "unknown agent" : agent.id)
+                + " | " + regimeBlockReason);
+            return null;
+        }
         if (agent == null || agent.disabled || isShadowMode(agent)) {
             writeScanLog("[ENTRY BLOCKED] " + ticker + " | "
                 + (agent == null ? "unknown agent" : agent.id)
@@ -6766,9 +6873,8 @@ public class AIToolAgent {
     public static String getRunCurrentTicker() { return runCurrentTicker; }
 
     public static RegimeLevel getLastKnownRegime() {
-        long ageMinutes = regimeDataAgeMinutes();
-        if (isRegularMarketHoursNow()
-            && (ageMinutes < 0 || ageMinutes > TimeUnit.MILLISECONDS.toMinutes(REGIME_MAX_AGE_MS))) {
+        if (lastRegimeDataTimeMs <= 0
+            || System.currentTimeMillis() - lastRegimeDataTimeMs > REGIME_MAX_AGE_MS) {
             return RegimeLevel.UNKNOWN;
         }
         return lastKnownRegime;
@@ -6777,6 +6883,13 @@ public class AIToolAgent {
     public static int         getLastScanSignalCount(){ return lastScanSignalCount; }
     public static String      getLastRegimeCheckTime(){ return lastRegimeCheckTime; }
     public static long        getLastRegimeDataAgeMinutes() { return regimeDataAgeMinutes(); }
+    public static String      getLastRegimeDataTimestamp() {
+        return lastRegimeDataTimeMs <= 0 ? null
+            : Instant.ofEpochMilli(lastRegimeDataTimeMs).atZone(NY)
+                .format(DateTimeFormatter.ISO_ZONED_DATE_TIME);
+    }
+    public static String      getLastRegimeDataDate() { return lastRegimeDataDate; }
+    public static int         getLastRegimeConsecutiveFailures() { return lastRegimeConsecutiveFailures; }
 
     // Status tracking for top agents full scan
     private static volatile boolean topAgentsFullScanRunning = false;

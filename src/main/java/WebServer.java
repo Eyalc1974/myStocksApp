@@ -8253,14 +8253,22 @@ public class WebServer {
                 AIToolAgent.RegimeLevel regime    = AIToolAgent.getLastKnownRegime();
                 String regimeDetail               = AIToolAgent.getLastRegimeDetail();
                 String regimeCheckTime            = AIToolAgent.getLastRegimeCheckTime();
+                String regimeDataTimestamp        = AIToolAgent.getLastRegimeDataTimestamp();
+                String regimeDataDate             = AIToolAgent.getLastRegimeDataDate();
                 int    signalCount                = AIToolAgent.getLastScanSignalCount();
                 long   regimeDataAge              = AIToolAgent.getLastRegimeDataAgeMinutes();
                 String checkedStr = (regimeCheckTime != null)
                     ? " &nbsp;·&nbsp; checked " + escapeHtml(regimeCheckTime)
-                    : " &nbsp;·&nbsp; <i>pending first check (runs at next scan or in ≤30 min)</i>";
+                    : " &nbsp;·&nbsp; <i>pending first regime refresh</i>";
                 checkedStr += regimeDataAge >= 0
                     ? " &nbsp;·&nbsp; data age " + regimeDataAge + " min"
                     : " &nbsp;·&nbsp; no valid regime data";
+                checkedStr += regimeDataTimestamp != null
+                    ? " &nbsp;·&nbsp; data observed " + escapeHtml(regimeDataTimestamp)
+                    : "";
+                checkedStr += regimeDataDate != null
+                    ? " &nbsp;·&nbsp; SPY data date " + escapeHtml(regimeDataDate)
+                    : "";
                 if (regime == AIToolAgent.RegimeLevel.VERY_WEAK) {
                     sb.append("<div style='margin-top:14px;background:#1a0a0a;border:2px solid #ef4444;border-radius:10px;padding:14px 16px;'>");
                     sb.append("<div style='font-size:15px;font-weight:700;color:#ef4444;margin-bottom:6px;'>⛔ Market Regime Filter Active — Capital Protection Mode</div>");

@@ -260,8 +260,12 @@ public class DataFetcher {
             ApiUsageTracker.track("TIME_SERIES_DAILY");
             HttpResponse<String> response = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) return response.body();
+            System.err.println("[DataFetcher] TIME_SERIES_DAILY HTTP " + response.statusCode()
+                + " for " + ticker);
             return null;
         } catch (Exception e) {
+            System.err.println("[DataFetcher] TIME_SERIES_DAILY request failed for " + ticker
+                + ": " + e.getMessage());
             return null;
         }
     }
@@ -281,8 +285,12 @@ public class DataFetcher {
             ApiUsageTracker.track("GLOBAL_QUOTE");
             HttpResponse<String> response = CLIENT.send(request, HttpResponse.BodyHandlers.ofString());
             if (response.statusCode() == 200) return response.body();
+            System.err.println("[DataFetcher] GLOBAL_QUOTE HTTP " + response.statusCode()
+                + " for " + ticker);
             return null;
         } catch (Exception e) {
+            System.err.println("[DataFetcher] GLOBAL_QUOTE request failed for " + ticker
+                + ": " + e.getMessage());
             return null;
         }
     }
